@@ -1,0 +1,8 @@
+build/
+build-*
+.cache/
+compile_commands.json
+*.uf2
+*.elf
+*.map
+.DS_Store

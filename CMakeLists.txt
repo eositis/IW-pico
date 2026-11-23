@@ -17,7 +17,7 @@ if(IW_PICO_FIRMWARE)
                       "docs/iw-pico_implementation_plan.md")
 else()
   # ---- Host build: core + parity harness ----
-  project(iw_pico_host CXX)
+  project(iw_pico_host C CXX)
   set(CMAKE_CXX_STANDARD 17)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
   if(NOT CMAKE_BUILD_TYPE)
@@ -33,10 +33,12 @@ else()
     iwcore/imagewriter.cpp
     iwcore/glyphs.cpp
     iwcore/bandpaper.cpp
-    raster/pwg.cpp)
+    raster/pwg.cpp
+    net/transport.cpp
+    net/http_ipp.cpp
+    net/jobstream.cpp)
   target_include_directories(iwcore PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 
+  enable_testing()  # must precede add_subdirectory for CTest to see tests
   add_subdirectory(tests/native)
-
-  enable_testing()
 endif()

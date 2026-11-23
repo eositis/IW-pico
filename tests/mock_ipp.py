@@ -138,7 +138,7 @@ def decode_document(body, stats):
         if row != hpx:
             raise Violation(f"page {pages}: got {row} rows, header says {hpx}")
         pages += 1
-        stats["pages"] = pages
+        stats["pages"] = stats.get("pages", 0) + pages
     return pages
 
 
@@ -177,18 +177,30 @@ def parse_ipp(body):
             nl = struct.unpack_from(">H", body, pos + 1)[0]
             name = body[pos + 3:pos + 3 + nl]
             pos2 = pos + 3 + nl
-            vals = []
-            while True:
-                if pos2 + 2 > len(body):
+
+            def read_value(p):
+                if p + 3 > len(body):
                     raise Violation("attr value truncated")
-                vtag, vlen = struct.unpack_from(">HH", body, pos2)
-                if vtag != 0x00:  # additional value marker
-                    break
-                val = body[pos2 + 4:pos2 + 4 + vlen]
-                if len(val) != vlen:
+                vt = body[p]
+                vl = struct.unpack_from(">H", body, p + 1)[0]
+                v = body[p + 3:p + 3 + vl]
+                if len(v) != vl:
                     raise Violation("value truncated")
-                vals.append(val)
-                pos2 += 4 + vlen
+                return v, p + 3 + vl
+
+            vals = []
+            v, pos2 = read_value(pos2)
+            vals.append(v)
+            while pos2 < len(body):
+                # continuation value = attribute-tag byte + name-length 0
+                nt = body[pos2]
+                if nt in TAG_BEGIN or nt < 0x10:
+                    break
+                nl2 = struct.unpack_from(">H", body, pos2 + 1)[0]
+                if nl2 != 0:
+                    break
+                v, pos2 = read_value(pos2)
+                vals.append(v)
             groups[cur].append((t, name.decode("latin1"), vals))
             pos = pos2
             continue
@@ -296,7 +308,10 @@ class Handler:
             body)
 
 
-class Server(socketserver.ThreadingTCPServer):
+class Server(socketserver.TCPServer):
+    # Synchronous on purpose: the main loop must only re-check the page
+    # count AFTER a handler fully returns (ThreadingTCPServer would block
+    # in accept() waiting for a request that never comes).
     allow_reuse_address = True
     daemon_threads = True
 
@@ -309,24 +324,22 @@ class Server(socketserver.ThreadingTCPServer):
         lock = threading.Lock()
 
         class H(socketserver.BaseRequestHandler):
+            timeout = 60  # a stalled client must not freeze the sync server
             def handle(self_inner):
                 try:
-                    Handler(self.request, stats, lock, expect_pages).handle()
+                    Handler(self_inner.request, stats, lock, expect_pages).handle()
                 except Violation as e:
                     print(f"VIOLATION: {e}", flush=True)
                     stats["violations"] = stats.get("violations", 0) + 1
                     try:
-                        self.request.sendall(b"HTTP/1.1 500 Internal Server Error\r\n"
+                        self_inner.request.sendall(b"HTTP/1.1 500 Internal Server Error\r\n"
                                              b"Content-Length: 0\r\nConnection: close\r\n\r\n")
                     except OSError:
                         pass
-                except (ConnectionReset, BrokenPipeError):
+                except (ConnectionResetError, BrokenPipeError):
                     pass
         return H
 
-
-class ConnectionReset(Exception):
-    pass
 
 
 def main():
@@ -334,7 +347,8 @@ def main():
     ap.add_argument("--port", type=int, default=8631)
     ap.add_argument("--expect-pages", type=int, default=0)
     args = ap.parse_args()
-    stats = {"pages": 0}
+    stats = {"pages": 0, "requests": 0, "black_px": 0, "nonwhite_px": 0,
+           "violations": 0}
     srv = Server(args.port, stats, args.expect_pages)
     print(f"mock-ipp listening on 127.0.0.1:{args.port}", flush=True)
     try:

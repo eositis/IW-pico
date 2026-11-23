@@ -40,6 +40,7 @@ enum : int {
     kBytesPerLine = 392,
     kColorOrder = 396,
     kColorSpace = 400,
+    kCompression = 404,
     kNumColors = 420,
     kTotalPageCount = 452,   // cupsInteger[0]
     kCrossFeedTransform = 456,  // cupsInteger[1]
@@ -81,6 +82,7 @@ int buildPageHeader(uint8_t out[kHeaderLen], const PageGeom &g) {
           static_cast<uint32_t>((g.widthPx * static_cast<int>(bpp) + 7) / 8));
     put32(out + kColorOrder, 0);               // chunked
     put32(out + kColorSpace, g.color ? 19u : 3u);  // SRGB : Black
+    put32(out + kCompression, 1);  // modified PackBits + row-repeat
     put32(out + kNumColors, g.color ? 3u : 1u);
 
     // One page per IPP job; identity transforms; full-frame image box;

@@ -6,3 +6,4 @@ compile_commands.json
 *.elf
 *.map
 .DS_Store
+tmp/

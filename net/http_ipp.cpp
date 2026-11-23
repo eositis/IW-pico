@@ -1,0 +1,309 @@
+#include "net/http_ipp.h"
+
+#include <cstring>
+
+namespace {
+
+struct Writer {
+    char *p;
+    char *end;
+    bool str(const char *s) {
+        while (*s) {
+            if (p >= end) return false;
+            *p++ = *s++;
+        }
+        return true;
+    }
+    bool u8(uint8_t v) {
+        if (p >= end) return false;
+        *p++ = static_cast<char>(v);
+        return true;
+    }
+    bool u16(uint16_t v) {
+        return u8(static_cast<uint8_t>(v >> 8)) && u8(static_cast<uint8_t>(v));
+    }
+    bool u32(uint32_t v) {
+        return u16(static_cast<uint16_t>(v >> 16)) &&
+               u16(static_cast<uint16_t>(v));
+    }
+    // One IPP attribute: tag, name ("" for the group's first attribute),
+    // value tag and value length + bytes.
+    bool attr(uint8_t tag, const char *name, uint8_t vtag, const char *val) {
+        size_t nlen = std::strlen(name);
+        size_t vlen = std::strlen(val);
+        if (!u8(tag) || !u16(static_cast<uint16_t>(nlen))) return false;
+        if (!str(name)) return false;
+        if (!u8(vtag) || !u16(static_cast<uint16_t>(vlen))) return false;
+        return str(val);
+    }
+};
+
+}  // namespace
+
+extern "C" size_t iw_ipp_build_request(char *buf, size_t cap, const char *path,
+                                       const char *host, uint16_t port,
+                                       const iw_ipp_params *p) {
+    if (!buf || cap < 96 || !path || !host || !p || !p->printer_uri)
+        return 0;
+    Writer w{buf, buf + cap};
+    if (!w.str("POST ")) return 0;
+    if (!w.str(path)) return 0;
+    if (!w.str(" HTTP/1.1\r\nHost: ")) return 0;
+    if (!w.str(host)) return 0;
+    if (port != 631) {
+        char ps[8] = {':', 0};
+        int n = 1;
+        char tmp[6];
+        int t = 0;
+        uint16_t v = port;
+        do { tmp[t++] = static_cast<char>('0' + v % 10); v /= 10; } while (v);
+        while (t) ps[n++] = tmp[--t];
+        ps[n] = '\0';
+        if (!w.str(ps)) return 0;
+    }
+    if (!w.str("\r\nContent-Type: application/ipp\r\n"
+               "Transfer-Encoding: chunked\r\n"
+               "Connection: keep-alive\r\n"
+               "Cache-Control: no-cache\r\n\r\n"))
+        return 0;
+
+    // IPP 1.1 Print-Job, then end-of-attributes: the raster document
+    // follows as further chunks of the same chunked body (RFC 8011 §4.1.7
+    // "Print-Job with document", sent with the request).
+    if (!w.u8(1) || !w.u8(1)) return 0;
+    if (!w.u16(0x0002)) return 0;               // operation-id: Print-Job
+    if (!w.u32(p->request_id)) return 0;
+    if (!w.u8(0x01)) return 0;                  // operation-attributes tag
+    if (!w.attr(0x47, "", 0x47, "utf-8")) return 0;          // charset
+    if (!w.attr(0x48, "language", 0x48, "en-us")) return 0;  // language
+    if (!w.attr(0x45, "printer-uri", 0x45, p->printer_uri)) return 0;
+    if (!w.attr(0x42, "requesting-user-name", 0x42,
+                p->requesting_user ? p->requesting_user : "printer"))
+        return 0;
+    if (!w.attr(0x42, "job-name", 0x42, p->job_name ? p->job_name : "iw-pico"))
+        return 0;
+    if (!w.attr(0x44, "document-format", 0x49, "image/pwg-raster")) return 0;
+    if (!w.attr(0x44, "compression", 0x44, "none")) return 0;
+    if (!w.u8(0x03)) return 0;                  // end-of-attributes
+    return static_cast<size_t>(w.p - buf);
+}
+
+// ---- incremental response parser ---------------------------------------
+
+enum {
+    RS_STATUS = 0,     // "HTTP/1.x SSS reason\r\n"
+    RS_HDR_NAME,       // accumulating a header name, looking for ':'
+    RS_CL_VALUE,       // digits of content-length
+    RS_TE_VALUE,       // looking for "chunked" in transfer-encoding
+    RS_CONN_VALUE,     // looking for "close" in connection
+    RS_HDR_OTHER,      // irrelevant header until EOL
+    RS_BODY,           // identity body
+    RS_CHUNK_LEN,      // chunk-size line
+    RS_CHUNK_DATA,     // chunk payload (discarded)
+    RS_TRAILER,        // trailer lines after last chunk
+    RS_DONE
+};
+
+static const char kHttp[] = "http/1."; // input is lowercased
+
+static const char kCL[] = "content-length";
+static const char kTE[] = "transfer-encoding";
+static const char kConn[] = "connection";
+
+extern "C" void iw_http_resp_init(iw_http_resp *r) {
+    std::memset(r, 0, sizeof(*r));
+    r->state = RS_STATUS;
+}
+
+extern "C" iw_err iw_http_resp_byte(iw_http_resp *r, uint8_t b0) {
+    if (r->state == RS_DONE || b0 == '\n') {
+        // '\n' handling is per-state below except when done.
+        if (r->state == RS_DONE) return IW_OK;
+    }
+    char b = static_cast<char>((b0 >= 'A' && b0 <= 'Z') ? b0 + 32 : b0);
+
+    switch (r->state) {
+        case RS_STATUS: {
+            if (b == '\r') return IW_OK;
+            if (b == '\n') {
+                if (r->aux < 7 || r->value < 100) return IW_EPROTO;
+                r->status = static_cast<uint16_t>(r->value);
+                r->aux = 0;
+                r->lineLen = 0;
+                r->value = 0;
+                r->state = RS_HDR_NAME;
+                return IW_OK;
+            }
+            if (r->aux < 7) {  // still matching "HTTP/1."
+                if (b != kHttp[r->aux]) return IW_EPROTO;
+                r->aux++;
+                return IW_OK;
+            }
+            if (r->aux == 7) {  // minor version digit
+                if (b < '0' || b > '9') return IW_EPROTO;
+                r->aux = 8;
+                return IW_OK;
+            }
+            if (r->aux == 8) {  // space
+                if (b != ' ') return IW_EPROTO;
+                r->aux = 9;
+                return IW_OK;
+            }
+            if (r->aux >= 12) return IW_OK;  // reason phrase: swallow
+            // status digits (exactly three)
+            if (b < '0' || b > '9') return IW_EPROTO;
+            r->value = r->value * 10 + (b - '0');
+            r->aux++;
+            return IW_OK;
+        }
+        case RS_HDR_NAME: {
+            if (b == '\n') {
+                // Empty line: end of headers.
+                if (r->chunked) {
+                    r->state = RS_CHUNK_LEN;
+                    r->value = 0;
+                    return IW_OK;
+                }
+                r->state = RS_BODY;  // contentLeft already in r->left
+                if (r->left == 0) {
+                    r->complete = 1;
+                    r->ok = (r->status >= 200 && r->status <= 299);
+                    r->state = RS_DONE;
+                }
+                return IW_OK;
+            }
+            if (b == ':') {
+                if (r->lineLen == 0) return IW_EPROTO;
+                r->line[r->lineLen < 23 ? r->lineLen : 23] = '\0';
+                if (std::strcmp(r->line, kCL) == 0) {
+                    r->state = RS_CL_VALUE;
+                    r->value = 0;
+                } else if (std::strcmp(r->line, kTE) == 0) {
+                    r->state = RS_TE_VALUE;
+                    r->aux = 0;
+                } else if (std::strcmp(r->line, kConn) == 0) {
+                    r->state = RS_CONN_VALUE;
+                    r->aux = 0;
+                } else {
+                    r->state = RS_HDR_OTHER;
+                }
+                return IW_OK;
+            }
+            if (b == '\r') {  // bare CR: expect LF next (handled by \n case)
+                return IW_OK;
+            }
+            if (r->lineLen < 23 && b >= 'a' && b <= 'z')
+                r->line[r->lineLen++] = b;
+            else if (b >= '0' && b <= '9' && r->lineLen < 23)
+                r->line[r->lineLen++] = b;
+            else if (r->lineLen < 23 && (b == '-' || b == '_'))
+                r->line[r->lineLen++] = b;
+            else {
+                // weird name char: ignore the rest of the line's identity
+                r->lineLen = 24;  // force mismatch
+            }
+            return IW_OK;
+        }
+        case RS_CL_VALUE: {
+            if (b == '\n') {
+                r->left = static_cast<uint32_t>(r->value);
+                r->state = RS_HDR_NAME;
+                r->lineLen = 0;
+                return IW_OK;
+            }
+            if (b >= '0' && b <= '9') {
+                if (r->value > 0xFFFFF0u) return IW_EPROTO;
+                r->value = r->value * 10 + (b - '0');
+            }
+            return IW_OK;  // spaces tolerated
+        }
+        case RS_TE_VALUE:
+        case RS_CONN_VALUE: {
+            if (b == '\n') {
+                r->state = RS_HDR_NAME;
+                r->lineLen = 0;
+                return IW_OK;
+            }
+            // match the token ("chunked" / "close") anywhere in the value
+            static const char kTok[2][8] = {"chunked", "close"};
+            static const unsigned kLen[2] = {7, 5};
+            const int which = (r->state == RS_CONN_VALUE) ? 1 : 0;
+            const char *tok = kTok[which];
+            const unsigned tl = kLen[which];
+            const char want = (r->aux < tl) ? tok[r->aux] : '\1';
+            if (b == want) {
+                r->aux++;
+                if (r->aux == tl) {
+                    if (which)
+                        r->close = 1;
+                    else
+                        r->chunked = 1;
+                    r->aux = 0;  // keep scanning: "close, chunked"
+                }
+            } else {
+                r->aux = (b == tok[0]) ? 1 : 0;
+            }
+            return IW_OK;
+        }
+        case RS_HDR_OTHER: {
+            if (b == '\n') {
+                r->state = RS_HDR_NAME;
+                r->lineLen = 0;
+            }
+            return IW_OK;
+        }
+        case RS_BODY: {
+            if (r->left > 0) r->left--;
+            if (r->left == 0) {
+                r->complete = 1;
+                r->ok = (r->status >= 200 && r->status <= 299);
+                r->state = RS_DONE;
+            }
+            return IW_OK;
+        }
+        case RS_CHUNK_LEN: {
+            if (b == '\n') {
+                if (r->value == 0) {
+                    r->state = RS_TRAILER;
+                    r->lineLen = 0;
+                    return IW_OK;
+                }
+                r->left = static_cast<uint32_t>(r->value);
+                r->state = RS_CHUNK_DATA;
+                r->value = 0;
+                return IW_OK;
+            }
+            if (b >= '0' && b <= '9')
+                r->value = r->value * 16 + (b - '0');
+            else if (b >= 'a' && b <= 'f')
+                r->value = r->value * 16 + (b - 'a' + 10);
+            else if (b == '\r' || b == ' ' || b == '\t')
+                return IW_OK;
+            else
+                return IW_EPROTO;  // chunk extensions ignored would be ';'
+            return IW_OK;
+        }
+        case RS_CHUNK_DATA: {
+            if (r->left > 0) {
+                r->left--;
+                return IW_OK;
+            }
+            return IW_EPROTO;  // parser should have moved on
+        }
+        case RS_TRAILER: {
+            if (b == '\n') {
+                if (r->lineLen == 0) {
+                    r->complete = 1;
+                    r->ok = (r->status >= 200 && r->status <= 299);
+                    r->state = RS_DONE;
+                }
+                r->lineLen = 0;
+                return IW_OK;
+            }
+            r->lineLen = 1;  // some trailer line
+            return IW_OK;
+        }
+        default:
+            return IW_OK;
+    }
+}

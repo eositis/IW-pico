@@ -1,0 +1,201 @@
+# iw-pico — Apple II usage guide
+
+How to get paper out of a modern network printer from your Apple IIe /
+IIc+ with an a2pico2 **Lite W** card, without a computer in the loop.
+
+---
+
+## 1. How it presents itself
+
+The card emulates an **Apple Super Serial Card** configured for a
+printer: the slot ROM is the genuine SSC firmware, and the emulated DIP
+switches read as fixed:
+
+| Switch block | Value | Meaning |
+|---|---|---|
+| DIP 1 | `11101110` | **9600 baud, printer mode** |
+| DIP 2 | `01110000` | 1 stop bit, 40 columns, auto-LF |
+
+So anything that talks to an SSC printer port works: `PR#n` / `Pr#n`,
+ProDOS `PR#n` boot, AppleWorks "ImageWriter" drivers, and any software
+emitting ImageWriter escape sequences (ESC @, ESC K n, backfeed
+graphics, superscripts, 1/6" and 8.5" forms tractors...).
+
+The nominal 9600 baud is cosmetic. The ACIA status register reflects
+the Pico's internal buffering: while the rasterizer and the network
+keep up, TDRE stays set and the driver streams at full speed; when the
+Pico falls behind (slow Wi-Fi, slow printer), TDRE clears and the
+Apple II driver pauses — **nothing is ever lost**, printing just
+takes a breath.
+
+## 2. Configure the network (USB console)
+
+Connect a USB-C cable to the card and open its CDC serial port at
+115200 8N1 (`picocom -b 115200 /dev/tty.usbmodem…`, `minicom`, or on
+the PC `mode COM9 /baud=115200`). Everything below is typed there;
+each accepted command replies `ok` and is **saved to flash
+immediately**.
+
+```
+ssid MyWifi
+password s3cret
+country US
+ipp ipp://192.168.1.50:631/ipp/print
+```
+
+Watch the console announce `net: joining "MyWifi"` → `net: associated;
+dhcp` → `net: up 192.168.1.123`, then:
+
+```
+test      → test: 192.168.1.50:631 -> http 200 (43 ms)
+sample    → sample: queued 1 page(s) (sending)   ← a page should print
+```
+
+### Finding your printer's IPP URI
+
+* **CUPS queue**: open `http://cups-host:631/printers/<name>` — the
+  *Connection* field shows e.g. `ipp://cups-host:631/printers/<name>`.
+  (Socket/LPD backends are fine; CUPS does the IPP→backend hop.)
+* **Printer's own queue**: most network laser printers answer directly
+  at `ipp://<address>/ipp/print` or `ipp://<address>/ipp/printer`.
+* Port defaults to 631, path to `/`; URI form is
+  `ipp://host[:port][/path]`, max 127 chars, no `ipp(s)://` — plain
+  IPP (no TLS) only.
+
+**Wi-Fi notes:** 2.4 GHz only (CYW43); WPA2-PSK (mixed mode) networks;
+`country` must match your legal WLAN domain. Prefer IP addresses in
+the URI: with a static IP config the card uses the **gateway as its
+DNS server**, so hostnames only resolve if your gateway does DNS.
+
+### Static IP
+
+```
+net static 192.168.1.200 192.168.1.1 255.255.255.0
+```
+(`net dhcp` switches back; bare `net` shows the current setting.)
+
+## 3. Connect the Apple II
+
+1. Power off, insert the card in any peripheral slot (the bus
+   interface decodes whichever slot select you use).
+2. Power on, enter Applesoft and print a test line:
+
+   ```
+   PR#5        ← your slot
+   PRINT "HELLO FROM MY APPLE II"
+   PRINT CHR$(12)   ← form feed: page flushes
+   PR#0
+   ```
+
+3. For software with printer setup menus (AppleWorks, etc.), pick
+   **slot n**, device **serial**, printer type **ImageWriter** — the
+   escape sequences it emits are exactly what the engine renders.
+
+**Page flush** happens on a form feed (CHR$ 12) or after `idle`
+seconds of silence (default 8 s — `idle 0` disables), because many
+drivers buffer to end-of-page. Text that ends without a form feed
+therefore appears a few seconds after the last byte. `autolf on`
+(default) makes the engine add a line feed after every carriage
+return, which is what a real ImageWriter needs — set `autolf off` if
+your software sends CR+LF pairs itself, otherwise output will be
+double-spaced.
+
+## 4. Color printing
+
+The ImageWriter ribbon's 4 CMYK planes are tracked per pixel; with
+color enabled the card composites them to full-color sRGB:
+
+```
+color color         ← track + composite ribbon colors
+pwgcolor srgb24     ← send color raster (default: auto)
+```
+
+Black, yellow, magenta, cyan — and the overlapping orange/green/purple
+"double" colors — come out as the composite colors you'd see on real
+ribbon paper. With the default `pwgcolor auto`, mono pages go out as
+tiny 1-bit rasters and color pages as `srgb24`; `pwgcolor gray1`
+forces everything (including colors) to 1-bit black-and-white, and
+`color mono` flattens all ink to black at render time — the fastest
+path.
+
+A good end-to-end check is any Apple II graphics demo using the ribbon
+colors (e.g. software that emits `ESC K 1..4`).
+
+## 5. Console reference
+
+```
+help status ssid password country ipp net page dpi color
+     pwgcolor autolf idle rollback factory reboot test sample
+```
+
+| Command | Effect |
+|---|---|
+| `status` | all settings + live counters (see below) |
+| `ssid <name>` / `password <psk>` | Wi-Fi credentials (`psk` alias ok) |
+| `country XX` | 2-letter ISO WLAN country code |
+| `ipp <uri>` | printer URI, `ipp://host[:port][/path]` |
+| `net` / `net dhcp` / `net static ip gw mask` | IP configuration |
+| `page letter` / `page a4` | page size |
+| `dpi <n>` | render density: any divisor of 1440, 72–1440 (default 240) |
+| `color mono` / `color color` | ribbon color tracking |
+| `pwgcolor auto` / `gray1` / `srgb24` | wire raster format |
+| `autolf on` / `off` | auto line-feed after carriage-return |
+| `idle <s>` | flush a silent page after n seconds (0–3600, 0 = never) |
+| `rollback <rows>` | backfeed window in band rows, 0–2048 (0 = auto) |
+| `factory` | erase stored settings, back to defaults |
+| `reboot` | warm reboot (`net` changes already re-init themselves) |
+| `test` | IPP probe against the configured printer, HTTP status + ms |
+| `sample` | queue a canned self-test page through the pipeline |
+
+Invalid input is rejected with a `usage:`/`invalid:` message and is
+**not** stored; a failed flash write rolls the setting back and says
+`save failed: settings NOT stored`.
+
+### Reading `status`
+
+```
+ssid MyWifi  psk set  country US  net dhcp  ipp ipp://192.168.1.50/ipp/print
+page letter  dpi 240  color mono  pwgcolor auto
+autolf on  idle 8s  rollback auto
+up 312s  rx 4815  band live 41  queued 1  drop p0/i0
+net up 192.168.1.123  sent 3  failed 0  last http 200  ring 2410
+```
+
+| Field | Meaning |
+|---|---|
+| `up` / `rx` | uptime, bytes received from the Apple II |
+| `band live` | rows of page currently in the rolling window |
+| `queued` | closed pages waiting to stream (0–2 typical) |
+| `drop p…/i…` | **pages dropped / ink rows dropped** — nonzero means the printer or network couldn't keep up and pages were lost. Lower `dpi`, fix Wi-Fi, or check the printer queue |
+| `net` | `off` / `joining` / `no ip` / `up <addr>` |
+| `sent` / `failed` | pages accepted by the printer / failed since boot |
+| `last http` | HTTP status of the last job (0 = never reached a server) |
+| `ring` | bytes buffered awaiting the socket (transient is normal) |
+
+`test` failures read directly: `net down (joining)` — still
+associating; `connect h:p failed` — wrong IP/port or printer asleep;
+`http 404` — wrong path; `[non-2xx]` — printer rejected the job
+(often a full tray or bad queue path).
+
+## 6. Persistence
+
+Settings are journaled to a pair of dedicated flash sectors (double
+buffering, CRC + sequence numbers; the a2pico Wi-Fi credential area is
+left untouched). Power-cycling the Apple II loses nothing: the card
+boots, rejoins the network and prints. `factory` erases the journal;
+defaults: Letter, 240 dpi, mono, auto, auto-LF on, 8 s idle, DHCP,
+country US.
+
+## 7. Tuning
+
+* **dpi**: 240 is the sweet spot. Color at 300 dpi looks crisper but
+  roughly doubles wire bytes (srgb24 line ≈ 7.6 KB before PackBits);
+  on a busy 2.4 GHz network watch `drop`/`failed` counts.
+* **idle**: set longer (e.g. `idle 30`) for software that prints with
+  long pauses mid-page; `idle 0` when the app always sends form feeds.
+* **rollback**: the backfeed window. `auto` sizes it to the page;
+  increase it (`rollback 2048`) for software that backfeeds far (some
+  graphics modes), decrease to save RAM on extreme dpi settings.
+* A page that fails (printer offline mid-page) is abandoned cleanly:
+  the connection drops, remaining pages stay queued and retry when a
+  new job starts; the Apple II side never notices beyond a pause.

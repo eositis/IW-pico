@@ -234,3 +234,19 @@ void BandPaper::noteStreamed(int n) {
         freedMark_++;
     }
 }
+
+void BandPaper::compositeSrgb24(const uint8_t *planes, int bpl, int widthPx,
+                                uint8_t *rgb) {
+    const uint8_t *py = planes, *pm = planes + bpl, *pc = planes + 2 * bpl,
+                  *pk = planes + 3 * bpl;
+    int x = 0;
+    for (int b = 0; b < bpl && x < widthPx; b++) {
+        const uint8_t y = py[b], m = pm[b], c = pc[b], k = pk[b];
+        for (int bit = 0; bit < 8 && x < widthPx; bit++, x++) {
+            const uint8_t mask = static_cast<uint8_t>(0x80 >> bit);
+            *rgb++ = (k | c) & mask ? 0 : 255;
+            *rgb++ = (k | m) & mask ? 0 : 255;
+            *rgb++ = (k | y) & mask ? 0 : 255;
+        }
+    }
+}

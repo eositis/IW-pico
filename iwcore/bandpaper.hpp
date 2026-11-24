@@ -75,6 +75,13 @@ public:
     // The streamer copied n handed-off rows to the network; frees their
     // slots. Call in order.
     void noteStreamed(int n);
+    // Expand one handed-off color row (4 packed 1bpp planes in order
+    // Y, M, C, K; a set bit is ink) to srgb24: exactly widthPx pixels,
+    // 3 bytes each.  Ink absorbs its complement: C(+K) kills red, M(+K)
+    // green, Y(+K) blue, so a lone yellow pixel is {255,255,0}.
+    static void compositeSrgb24(const uint8_t *planes, int bpl, int widthPx,
+                                uint8_t *rgb);
+
     // All heightPx() rows of the active page handed off.
     bool pageDone() const {
         return streamOpen_ && streamCursor_ >= curPageEnd_;

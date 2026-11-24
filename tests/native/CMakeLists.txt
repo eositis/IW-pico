@@ -23,6 +23,11 @@ add_executable(cfg_test cfg_test.cpp)
 target_link_libraries(cfg_test PRIVATE iwcore)
 add_test(NAME cfg COMMAND cfg_test)
 
+# srgb24 compositing + mono flatten (no network).
+add_executable(color_test color_test.cpp)
+target_link_libraries(color_test PRIVATE iwcore)
+add_test(NAME color COMMAND color_test)
+
 # Settings console: command parsing/validation/persistence via the same mock.
 add_executable(console_test
   console_test.cpp

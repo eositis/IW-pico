@@ -133,8 +133,12 @@ static bool commit(iw_console *c, const iw_cfg *before, bool full) {
 
 static void show_status(iw_console *c) {
     const iw_cfg *g = c->cfg;
-    char ip[16], buf[OUT_CAP];
+    char ip[16], rb[16], buf[OUT_CAP];
     fmt_ipv4(g->ip, ip, sizeof ip);
+    if (g->rollback_rows)
+        snprintf(rb, sizeof rb, "%u", (unsigned)g->rollback_rows);
+    else
+        snprintf(rb, sizeof rb, "auto");
     snprintf(buf, sizeof buf,
              "ssid %s\npsk %s\ncountry %s\nnet %s%s%s\nipp %s\n"
              "page %s  dpi %u  color %s  pwgcolor %s\n"
@@ -147,8 +151,7 @@ static void show_status(iw_console *c) {
              g->pwg_color == 2   ? "srgb24"
              : g->pwg_color == 1 ? "gray1"
                                  : "auto",
-             g->auto_lf ? "on" : "off", (unsigned)g->idle_flush_s,
-             g->rollback_rows ? "auto" : "0");
+             g->auto_lf ? "on" : "off", (unsigned)g->idle_flush_s, rb);
     c->puts_msg(c->print_ctx, buf);
     if (c->status_extra) {
         char extra[OUT_CAP];

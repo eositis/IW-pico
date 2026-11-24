@@ -65,16 +65,32 @@ void JobStream::disconnect() {
 }
 
 bool JobStream::appendRaw(const uint8_t *p, size_t n) {
-    if (cap_ - len_ < n)
-        return false;
+    if (cap_ - off_ - len_ < n) {
+        // Tail exhausted but bytes were already sent at the head: compact
+        // the live window down first; only fail if the ring is truly full.
+        if (off_ == 0)
+            return false;
+        std::memmove(ring_, ring_ + off_, len_);
+        off_ = 0;
+        if (cap_ - len_ < n)
+            return false;
+    }
     std::memcpy(ring_ + off_ + len_, p, n);
     len_ += n;
     return true;
 }
 
 bool JobStream::appendChunk(const uint8_t *p, size_t n) {
-    if (n == 0 || n > 65535 || cap_ - len_ < n + 7)
+    if (n == 0 || n > 65535)
         return false;
+    if (cap_ - off_ - len_ < n + 7) {
+        if (off_ == 0)
+            return false;
+        std::memmove(ring_, ring_ + off_, len_);
+        off_ = 0;
+        if (cap_ - len_ < n + 7)
+            return false;
+    }
     size_t w = putHexChunk(ring_ + off_ + len_, n);
     std::memcpy(ring_ + off_ + len_ + w, p, n);
     len_ += w + n;
@@ -97,6 +113,8 @@ size_t JobStream::drain() {
             off_ += n;
             len_ -= n;
             sent += n;
+            if (len_ == 0)
+                off_ = 0;
             continue;
         }
         if (e == IW_EAGAIN)
@@ -121,10 +139,20 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
     }
 
     const int bpl = band->bytesPerLine();
-    const int bpp = geom.color ? 3 : 1;
-    const size_t encNeed = static_cast<size_t>(bpl) * 4 + 16;
-    const size_t rowCap = static_cast<size_t>(bpl) * 3 + 16 + 7;
-    if (bpl <= 0 || scratchCap_ < encNeed) {
+    const bool color = geom.color;
+    const int bpp = color ? 3 : 1;
+    // A mono row is bpl packed bytes; a color row is widthPx srgb24
+    // pixels.  PackBits expands at most 2x (1-pixel runs encode to
+    // prefix+pixel), hence the 2*bpl+8 encoded sink and the rowCap below.
+    const size_t rowBytes =
+        color ? static_cast<size_t>(band->widthPx()) * 3
+              : static_cast<size_t>(bpl);
+    // Scratch: [encoded ≤2*rowBytes][16][prev row][white row][px buf].
+    // Mono only uses through [prev] plus a zero row in [white].
+    const size_t encNeed = rowBytes * 5 + 32;
+    const size_t rowCap = rowBytes * 2 + 32;
+    if (bpl <= 0 || scratchCap_ < encNeed ||
+        (color && band->planes() != 4)) {
         // Misconfiguration: cannot encode this geometry. Drain and fail.
         pageFailed_ = true;
     }
@@ -135,7 +163,7 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
 
     // 2. HTTP head + IPP Print-Job prefix.
     if (!pageFailed_ && !headSent_) {
-        if (cap_ - len_ < IW_IPP_REQ_MAX + 8 && (drain(), cap_ - len_ < IW_IPP_REQ_MAX + 8))
+        if (cap_ - off_ - len_ < IW_IPP_REQ_MAX + 8 && (drain(), cap_ - off_ - len_ < IW_IPP_REQ_MAX + 8))
             return R_AGAIN;
         char req[IW_IPP_REQ_MAX];
         iw_ipp_params prm{uri_, user_, job_,
@@ -166,8 +194,8 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
 
     // 3. PWG sync + page header (scratch reused after this).
     if (!pageFailed_ && headSent_ && !bodyOpen_) {
-        if (cap_ - len_ < pwg::kHeaderLen + 7 + 11 &&
-            (drain(), cap_ - len_ < pwg::kHeaderLen + 7 + 11))
+        if (cap_ - off_ - len_ < pwg::kHeaderLen + 7 + 11 &&
+            (drain(), cap_ - off_ - len_ < pwg::kHeaderLen + 7 + 11))
             return R_AGAIN;
         uint8_t sync[4];
         pwg::putSync(sync);
@@ -180,28 +208,32 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
     // 4. Rows: pop only when the ring provably fits the worst case.
     if (!pageFailed_ && bodyOpen_ && !tailSent_) {
         if (!encStarted_) {
-            std::memset(scratch_, 0, encNeed);  // zero row lives at the tail
-            if (!enc_.begin(&sink_, bpl, bpp, scratch_))
+            std::memset(scratch_, 0, encNeed);
+            if (!enc_.begin(&sink_, static_cast<int>(rowBytes), bpp, scratch_))
                 pageFailed_ = true;
             else
                 encStarted_ = true;
         }
-        const uint8_t *zeros = scratch_ + static_cast<size_t>(3 * bpl + 16);
+        // Blank-row stand-ins live past [prev]; pxbuf is the composite
+        // target for color rows.  Mono blank = all-zero (paper); color
+        // blank = all-white, filled into pxbuf on demand below.
+        const uint8_t *blankRow = scratch_ + 3 * rowBytes + 16;
+        uint8_t *pxbuf = scratch_ + 4 * rowBytes + 16;
         while (!pageFailed_ && band->rowReady()) {
-            if (off_ > 1024 && cap_ - len_ < rowCap) {
+            if (off_ > 1024 && cap_ - off_ - len_ < rowCap) {
                 std::memmove(ring_, ring_ + off_, len_);
                 off_ = 0;
             }
-            if (cap_ - len_ < rowCap) {
+            if (cap_ - off_ - len_ < rowCap) {
                 drain();
-                if (cap_ - len_ < rowCap) {
+                if (cap_ - off_ - len_ < rowCap) {
                     if (!connected_)
                         pageFailed_ = true;  // socket died mid-page
                     else
                         break;  // socket slow: keep row in band, retry later
                 }
             }
-            if (cap_ - len_ < rowCap) {
+            if (cap_ - off_ - len_ < rowCap) {
                 pageFailed_ = true;
                 break;
             }
@@ -209,7 +241,18 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
             if (!band->nextRow(&r))
                 break;
             if (!pageFailed_) {
-                if (!enc_.row(r.blank ? zeros : r.data)) {
+                const uint8_t *pix;
+                if (!color) {
+                    pix = r.blank ? blankRow : r.data;
+                } else if (r.blank) {
+                    std::memset(pxbuf, 0xFF, rowBytes);
+                    pix = pxbuf;
+                } else {
+                    BandPaper::compositeSrgb24(r.data, bpl, band->widthPx(),
+                                               pxbuf);
+                    pix = pxbuf;
+                }
+                if (!enc_.row(pix)) {
                     pageFailed_ = true;  // ring accounting bug; abort page
                     band->noteStreamed(1);
                     break;
@@ -244,7 +287,7 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
 
     // 6. Tail chunk + response.
     while (!tailSent_) {
-        if (cap_ - len_ < rowCap && (drain(), cap_ - len_ < rowCap))
+        if (cap_ - off_ - len_ < rowCap && (drain(), cap_ - off_ - len_ < rowCap))
             return R_AGAIN;
         if (!enc_.flush()) {
             pageFailed_ = true;

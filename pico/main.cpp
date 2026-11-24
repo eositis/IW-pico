@@ -51,8 +51,11 @@ namespace {
 
 /* ---------------- static arenas (no heap beyond STL's small uses) ------ */
 alignas(8) uint8_t g_bandArena[224 * 1024];
-alignas(4) uint8_t g_jsRing[16 * 1024];
-alignas(4) uint8_t g_jsScratch[8 * 1024];
+/* Ring needs one worst-case encoded row (2x PackBits expansion + chunk
+ * framing): color srgb24 at 300 dpi is ~7.6 KB raw, ~15.4 KB worst case.
+ * Scratch layout is 5 row-buffers + slack (see JobStream::page). */
+alignas(4) uint8_t g_jsRing[24 * 1024];
+alignas(4) uint8_t g_jsScratch[40 * 1024];
 
 /* ---------------- device state ------------------------------------------ */
 iw_cfg g_cfg;
@@ -201,7 +204,10 @@ pwg::PageGeom make_geom(const BandPaper &band, const iw_cfg &cfg) {
     g.dpi = band.dpi();
     g.widthPx = band.widthPx();
     g.heightPx = band.heightPx();
-    g.color = cfg.pwg_color == 2 && cfg.color_mode;  // M5 wires srgb24
+    /* srgb24 is the only wire format that benefits from keeping four
+     * ink planes; everything else prints like a mono ImageWriter (the
+     * band flattens every ribbon color to black). */
+    g.color = cfg.pwg_color == 2 && cfg.color_mode && band.planes() == 4;
     if (cfg.page_size == BandPaper::PAGE_A4) {
         g.widthPt = 595;
         g.heightPt = 842;
@@ -225,11 +231,14 @@ bool reinit_dev(bool full) {
         BandPaper::Params p;
         p.dpi = g_cfg.dpi;
         p.size = g_cfg.page_size ? BandPaper::PAGE_A4 : BandPaper::PAGE_LETTER;
-        p.color = g_cfg.color_mode != 0;
+        p.color = g_cfg.color_mode != 0 && g_cfg.pwg_color == 2;
         p.rollback = g_cfg.rollback_rows ? g_cfg.rollback_rows : 384;
         bool ok = false;
-        for (int slots : {768, 512, 384, 256}) {
+        for (int slots : {768, 512, 384, 256, 192, 128}) {
             p.ringSlots = slots;
+            // validParams wants ringSlots >= 2*rollback + 2; color keeps
+            // four planes per row, so the ladder shrinks the ring first.
+            p.rollback = MIN(p.rollback, slots / 2 - 1);
             if (BandPaper::validParams(p) &&
                 BandPaper::arenaBytes(p) <= sizeof g_bandArena &&
                 g_band.init(p, g_bandArena, sizeof g_bandArena)) {

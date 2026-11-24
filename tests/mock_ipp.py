@@ -134,6 +134,10 @@ def decode_document(body, stats):
                 else:
                     pxv = [line[i:i + 3] for i in range(0, row_len, 3)]
                     stats["nonwhite_px"] += sum(1 for p in pxv if p != b"\xff\xff\xff")
+                    stats["black_px"] += sum(1 for p in pxv if p == b"\x00\x00\x00")
+                    stats["cmy_px"] += sum(
+                        1 for p in pxv if p in (b"\xff\xff\x00", b"\xff\x00\xff",
+                                                b"\x00\xff\xff"))
                 row += 1
         if row != hpx:
             raise Violation(f"page {pages}: got {row} rows, header says {hpx}")
@@ -348,7 +352,7 @@ def main():
     ap.add_argument("--expect-pages", type=int, default=0)
     args = ap.parse_args()
     stats = {"pages": 0, "requests": 0, "black_px": 0, "nonwhite_px": 0,
-           "violations": 0}
+             "cmy_px": 0, "violations": 0}
     srv = Server(args.port, stats, args.expect_pages)
     print(f"mock-ipp listening on 127.0.0.1:{args.port}", flush=True)
     try:
@@ -363,6 +367,7 @@ def main():
     v = stats.get("violations", 0)
     print(f"report: requests={stats.get('requests', 0)} pages={stats.get('pages', 0)} "
           f"black_px={stats.get('black_px', 0)} nonwhite_px={stats.get('nonwhite_px', 0)} "
+          f"cmy_px={stats.get('cmy_px', 0)} "
           f"violations={v}", flush=True)
     if v or (args.expect_pages and stats.get("pages", 0) < args.expect_pages):
         sys.exit(1)

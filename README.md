@@ -1,0 +1,147 @@
+# iw-pico — Apple II ImageWriter → network IPP printing
+
+iw-pico turns an [a2pico](https://github.com/oliverschmidt/a2pico) (RP2350)
+card in an Apple IIe/c+ into a **Super Serial Card configured as an
+ImageWriter II** — except the "printer" is any IPP printer on your LAN.
+Apple II software sends ordinary ImageWriter byte streams; the Pico
+rasterizes them in real time, encodes **PWG/1.0 raster on the fly**
+(chunked HTTP IPP `Print-Job`), and streams it to the printer. No
+computer, no spool file, no PDF: paper comes out of the modern printer as
+the Apple II prints it.
+
+```
+ Apple II  ──slot──▶  a2pico Lite W          LAN                IPP printer
+ (Pr#7 /    6551 ACIA   core 1: SSC bus      ┌────┐   PWG/1.0   ┌───────────┐
+  ImageWriter  ◀──backpressure── core 0:     │ Wi-├──srgb24/───▶│ e.g. IPP  │
+  software)            ImageWriter engine →  │ Fi)│   bit/gray1 │ queue     │
+                       rolling band window ──┘    └────────────▶└───────────┘
+```
+
+## What it does
+
+- **Bus side (core 1):** vendored a2pico Super Serial Card emulation —
+  6551 ACIA registers, the authentic SSC ROM (`341-0065-A.bin`), and
+  slot I/O. Status follows the ACIA's TDRE, so when the Pico is busy the
+  Apple II driver simply waits: flow control comes for free.
+- **Raster (core 0):** the ImageWriter command decoder from
+  [gs2print](https://github.com/jawaidbazyar2/gs2print) renders into a
+  *band paper* — a rolling window of ~11 in of page with backfeed
+  (rollback) support, so proportional spacing, superscripts and the
+  ImageWriter graphics backfeed all work with zero page buffering.
+- **Wire:** PWG/1.0 `Print-Job` over HTTP/1.1 chunked transfer, 2
+  transport slots, produced strictly as a stream. Mono pages go out as
+  `sbitsbinary` (bitonal); color pages composite the 4 CMYK ribbon
+  planes to `srgb24`.
+- **Config:** Wi-Fi SSID/PSK, country code, DHCP or static IP, the IPP
+  URI, page size, DPI, color mode, and tuning knobs live in a
+  double-buffered, CRC'd journal in two flash sectors — every console
+  change is saved, **everything survives a power cycle**. `factory`
+  wipes it back to defaults.
+- **Console:** a serial console over the Pico's USB port (USB-C, CDC
+  ACM, 115200 8N1) to configure, test and diagnose everything.
+
+## Hardware
+
+| Board | Works? |
+|---|---|
+| **a2pico2 Lite W** (RP2350 + CYW43 radio) | ✔ the target board — PIO1 is free for the Wi-Fi chip |
+| a2pico2 (40 pin, no radio) | ✖ firmware boots but printing needs the radio |
+
+The card emulates the SSC in whichever slot it is plugged into; the
+6502 bus interface decodes the slot-select lines.
+
+## Build & flash
+
+Requires the [Pico Pico SDK](https://github.com/raspberrypi/pico-sdk)
+**2.3.0** and arm-none-eabi-gcc 13.
+
+```sh
+# firmware (UF2)
+cmake -B build-firmware -G Ninja \
+      -DPICO_SDK_PATH=$HOME/pico-sdk \
+      -DPICO_BOARD=pico2_w -DIW_PICO_FIRMWARE=ON
+cmake --build build-firmware
+# → build-firmware/iw-pico.uf2 : hold BOOTSEL, plug in USB, drop the file
+
+# host build: same engine + tests, no hardware needed
+cmake -B build-host
+ctest --test-dir build-host --output-on-failure
+```
+
+The host suite includes a full end-to-end test against a bundled
+**mock IPP server** (`tests/mock_ipp.py`): real ImageWriter byte
+streams → band paper → PWG → chunked HTTP → decoded back to pixels and
+checked (mono and color scenarios, dead-server and half-dead-server
+fault injection, 100-page soak).
+
+## Quickstart
+
+1. Flash the UF2, keep the USB-C cable attached, open the Pico's serial
+   port (115200). You get a banner:
+
+   ```
+   iw-pico: Apple II ImageWriter -> IPP (PWG). Type `help`.
+   band: 2040x2640px @240dpi mono, ring 768 slots
+   net: no ssid configured (console: `ssid`... then `password`)
+   ```
+
+2. Point it at your network and printer:
+
+   ```
+   ssid MyWifi
+   password s3cret
+   country DE
+   ipp ipp://192.168.1.50:631/ipp/print
+   ```
+
+   Watch `net: up 192.168.1.123`, then verify with `test` (sends an IPP
+   Get-Printer-Attributes probe and reports the HTTP status) and `sample`
+   (queues a canned self-test page through the real print pipeline).
+
+3. On the Apple II, select the card's slot as the printer (e.g. `Pr#7`
+   from Applesoft, or the slot's printer driver) with any software that
+   emits ImageWriter output. Text starts printing immediately; pages
+   flush on form-feed or after `idle` seconds of silence.
+
+Settings persist — after a power cycle the card rejoins Wi-Fi and prints
+with no interaction.
+
+Full Apple II-side instructions, the complete console reference, and
+troubleshooting: **[docs/apple2-guide.md](docs/apple2-guide.md)**.
+First-boot bench checklist: **[docs/hil-checklist.md](docs/hil-checklist.md)**.
+
+## Defaults
+
+| Setting | Default | Console command |
+|---|---|---|
+| Wi-Fi | off (SSID unset) | `ssid` / `password` |
+| Country | `US` | `country` |
+| IP | DHCP | `net dhcp` / `net static ip gw mask` |
+| IPP URI | unset | `ipp ipp://host[:port][/path]` (port 631, path `/`) |
+| Page | US Letter | `page letter \| a4` |
+| DPI | 240 (any divisor of 1440, 72–1440) | `dpi` |
+| Color | mono | `color mono` / `color color` |
+| PWG color | auto | `pwgcolor auto \| gray1 \| srgb24` |
+| Auto-LF after CR | on | `autolf on \| off` |
+| Idle page flush | 8 s (0 = never) | `idle` |
+| Backfeed window | auto | `rollback` |
+
+## Repository layout
+
+```
+apple/      SSC ROM image + board glue for core 1
+pico/       firmware main, serial console, vendored a2pico bus core
+iwcore/     ImageWriter decoder + band paper (from gs2print, modified)
+raster/     PWG/1.0 encoder (PackBits, color/mono)
+net/        HTTP/IPP chunking, JobStream, lwIP transport
+cfg/        flash journal for settings
+docs/       user guide, hardware checklist, implementation plan
+tests/      unit + end-to-end tests, mock IPP server
+scripts/    e2e driver
+```
+
+## License
+
+Firmware code: GPLv3 (derivative of gs2print and a2pico, both GPLv3).
+The vendored Apple Super Serial Card ROM is Apple's firmware; see
+`apple/LICENSE.super-serial-card`.

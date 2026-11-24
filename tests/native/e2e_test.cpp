@@ -25,13 +25,39 @@ namespace {
 
 int g_dpi = 240;
 
-// Deterministic multi-page document: text banner + 8-pin graphics block
-// (ESC K) so the mock sees real black pixels, then form feed.
-std::vector<uint8_t> makeDoc(int pages) {
+// Deterministic multi-page document: text banner + raw byte block (the
+// ESC K arm swallows the count as a color select, so the bytes land as
+// ordinary printable text — enough dense ink for the mock's counters),
+// then form feed.
+// In color mode: banner lines printed through each ImageWriter II ribbon
+// color (ESC K n: 0 black, 1 yellow, 2 magenta, 3 cyan) so the composite
+// must show pure K/Y/M/C srgb24 triples.
+std::vector<uint8_t> makeDoc(int pages, bool color) {
     std::vector<uint8_t> v;
     auto add = [&](const std::string &s) {
         v.insert(v.end(), s.begin(), s.end());
     };
+    if (color) {
+        static const char *kWords[4] = {"BLACK", "YELLOW", "MAGENTA", "CYAN"};
+        for (int p = 1; p <= pages; p++) {
+            char buf[80];
+            for (int c = 0; c < 4; c++) {
+                v.push_back(0x1b);
+                v.push_back('K');
+                v.push_back(static_cast<uint8_t>('0' + c));
+                for (int ln = 0; ln < 10; ln++) {
+                    snprintf(buf, sizeof(buf), "%s page %d line %d %s\r\n",
+                             kWords[c], p, ln, kWords[c]);
+                    add(buf);
+                }
+            }
+            v.push_back(0x1b);
+            v.push_back('K');
+            v.push_back('0');
+            v.push_back(0x0c);
+        }
+        return v;
+    }
     for (int p = 1; p <= pages; p++) {
         char buf[64];
         for (int ln = 0; ln < 12; ln++) {
@@ -61,7 +87,7 @@ std::vector<uint8_t> makeDoc(int pages) {
 int main(int argc, char **argv) {
     const char *uri = "ipp://127.0.0.1:8631/";
     int pages = 3;
-    bool tolerate = false, expectAllFail = false;
+    bool tolerate = false, expectAllFail = false, color = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--uri") && i + 1 < argc)
             uri = argv[++i];
@@ -71,6 +97,8 @@ int main(int argc, char **argv) {
             tolerate = true;
         else if (!strcmp(argv[i], "--expect-all-failures"))
             expectAllFail = true;
+        else if (!strcmp(argv[i], "--color"))
+            color = true;
         else {
             fprintf(stderr, "unknown arg %s\n", argv[i]);
             return 2;
@@ -80,7 +108,7 @@ int main(int argc, char **argv) {
     BandPaper::Params p;
     p.dpi = g_dpi;
     p.size = BandPaper::PAGE_LETTER;
-    p.color = false;
+    p.color = color;
     p.ringSlots = 768;  // >= 2*rollback+2 (validParams)
     p.rollback = 352;
     std::vector<uint8_t> arena(BandPaper::arenaBytes(p));
@@ -90,8 +118,10 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    static uint8_t ring[16384];
-    static uint8_t scratch[8192];
+    // Sized for the worst-case color row (2*rowBytes ring budget,
+    // 5*rowBytes+32 scratch): letter @ 240 dpi srgb24 = 6117 B/row.
+    static uint8_t ring[32768];
+    static uint8_t scratch[64 * 1024];
     iw_transport t;
     iw_posix_transport_init(&t);
     JobStream js;
@@ -106,11 +136,11 @@ int main(int argc, char **argv) {
     geom.heightPx = band.heightPx();
     geom.widthPt = 612;
     geom.heightPt = 792;
-    geom.color = false;
+    geom.color = color;
     geom.mediaName = "na_letter_8.5x11";
 
     ImageWriter iw(&band);
-    std::vector<uint8_t> doc = makeDoc(pages);
+    std::vector<uint8_t> doc = makeDoc(pages, color);
 
     // Interleave feeding (like the SSC FIFO trickling bytes) with
     // streaming; one loop, allocation-free, bounded wall time.

@@ -34,19 +34,23 @@ wait_mock() { # expected_exit
     return 0
 }
 
-check_report() { # pages black_min
-    local want_pages=$1 want_black=$2
+check_report() { # pages black_min [nonwhite_min] [cmy_min]
+    local want_pages=$1 want_black=$2 want_nonwhite=${3:-0} want_cmy=${4:-0}
     local line
     line=$(grep "^report:" "$LOG" | tail -1)
     [ -n "$line" ] || { echo "  no report line"; return 1; }
     echo "  $line"
-    local got_pages got_black got_viol
+    local got_pages got_black got_viol got_nonwhite got_cmy
     got_pages=$(echo "$line" | sed -n 's/.*pages=\([0-9]*\).*/\1/p')
     got_black=$(echo "$line" | sed -n 's/.*black_px=\([0-9]*\).*/\1/p')
+    got_nonwhite=$(echo "$line" | sed -n 's/.*nonwhite_px=\([0-9]*\).*/\1/p')
+    got_cmy=$(echo "$line" | sed -n 's/.*cmy_px=\([0-9]*\).*/\1/p')
     got_viol=$(echo "$line" | sed -n 's/.*violations=\([0-9]*\)/\1/p')
     [ "$got_viol" = "0" ] || { echo "  violations=$got_viol"; return 1; }
     [ "$got_pages" = "$want_pages" ] || { echo "  pages=$got_pages want $want_pages"; return 1; }
     [ "$got_black" -ge "$want_black" ] || { echo "  black_px=$got_black want >= $want_black"; return 1; }
+    [ "$got_nonwhite" -ge "$want_nonwhite" ] || { echo "  nonwhite_px=$got_nonwhite want >= $want_nonwhite"; return 1; }
+    [ "$got_cmy" -ge "$want_cmy" ] || { echo "  cmy_px=$got_cmy want >= $want_cmy"; return 1; }
     return 0
 }
 
@@ -102,6 +106,20 @@ if start_mock $P4 100; then
     fi
 else
     echo "  mock failed to start"; fails=$((fails+1))
+fi
+
+# --- color: srgb24 document with CMY ribbon colors --------------------------
+scenario "color: 2 srgb24 pages -> mock"
+P5=$((PORT+4))
+if start_mock $P5 2; then
+    if "$BIN" --uri "ipp://127.0.0.1:$P5/" --pages 2 --color; then
+        wait_mock 0 && check_report 2 4000 4000 4000 || fails=$((fails+1))
+    else
+        echo "  e2e_test failed"; kill $MOCK_PID 2>/dev/null; wait $MOCK_PID 2>/dev/null
+        cat "$LOG"; fails=$((fails+1))
+    fi
+else
+    echo "  mock failed to start"; cat "$LOG"; fails=$((fails+1))
 fi
 
 if [ $fails -eq 0 ]; then echo "e2e_host: all scenarios passed"; exit 0

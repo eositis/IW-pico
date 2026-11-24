@@ -103,3 +103,16 @@ Target board = A2Pico2Lite W with a standard Raspberry Pi Pico 2 W module (CYW43
 gs2print has no LICENSE file: we vendor its core with attribution and you accept responsibility for upstream permission (will note in README + you may want to ping the author).
 Plain ipp:// on the LAN (no IPPS/TLS), one IPP job per spool page, default Letter/240 dpi/mono/gray1, auto‑LF default matching the current SSC DIP (auto‑LF on).
 The Apple II side uses any ImageWriter‑targeted software (GS Squared, print utilities, Applesoft PR#) — this project emulates the printer device, not Apple II‑side drivers.
+
+To do list:
+Toolchain + environment check
+Ground PWG/IPP wire formats from authoritative sources
+M1: scaffold repo, vendor gs2print core + super-serial-card, git init
+M1: native host harness + BandPaper parity test vs desktop Page
+M2: pwg.cpp encoder + RLE + golden decode test (pure Python)
+M2: mock IPP server e2e soak test
+M3: firmware bring-up: SSC FIFO path, USB console, flash config store
+M4: Wi-Fi + lwIP + real IPP print path
+M5: color mode, backpressure hardening, docs, README
+
+

@@ -212,7 +212,7 @@ extern "C" iw_err iw_http_resp_byte(iw_http_resp *r, uint8_t b0) {
                 return IW_OK;
             }
             if (b >= '0' && b <= '9') {
-                if (r->value > 0xFFFFF0u) return IW_EPROTO;
+                if (static_cast<uint32_t>(r->value) > 0xFFFFF0u) return IW_EPROTO;
                 r->value = r->value * 10 + (b - '0');
             }
             return IW_OK;  // spaces tolerated

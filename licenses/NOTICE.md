@@ -15,8 +15,12 @@ Apple Super Serial Card ROM and the super-serial-card bridge firmware
 (https://github.com/oliverschmidt/super-serial-card, BSD-style LICENSE retained
 as apple/LICENSE.super-serial-card), vendored from Oliver Schmidt's repositories.
 
-## a2pico (third_party/a2pico, fetched at build time)
-https://github.com/oliverschmidt/a2pico — fetch (MIT).
+## a2pico runtime (pico/a2pico/)
+Vendored verbatim (byte-identical) from https://github.com/oliverschmidt/a2pico
+at commit 09aacfac7c8ecfd338c8ec7681053759b6307ed7 (MIT; text retained as
+pico/a2pico/LICENSE.a2pico).  Vendored files: a2pico.h/.c, a2pico1.c,
+a2pico2.c, a2pico2.pio, CMakeLists.txt, boards/.  Update the vendored tree by
+re-copying from that repository; no local patches to carry forward.
 
 ## Format references (docs/)
 PWG 5102.4-2012 raster format (PWG, royalty-free implementation spec),

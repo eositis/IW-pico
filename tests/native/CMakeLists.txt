@@ -17,3 +17,15 @@ target_include_directories(e2e_test PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 
 add_test(NAME e2e_host
   COMMAND ${CMAKE_SOURCE_DIR}/scripts/e2e_host.sh ${CMAKE_BINARY_DIR})
+
+# Settings store: cfg/ against a RAM NOR-flash mock.
+add_executable(cfg_test cfg_test.cpp)
+target_link_libraries(cfg_test PRIVATE iwcore)
+add_test(NAME cfg COMMAND cfg_test)
+
+# Settings console: command parsing/validation/persistence via the same mock.
+add_executable(console_test
+  console_test.cpp
+  ${CMAKE_SOURCE_DIR}/pico/console.c)
+target_link_libraries(console_test PRIVATE iwcore)
+add_test(NAME console COMMAND console_test)

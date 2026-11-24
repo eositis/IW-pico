@@ -3,4 +3,4 @@
 .type firmware, %object
 .balign 4
 firmware:
-.incbin "../341-0065-A.bin"
+.incbin "341-0065-A.bin"

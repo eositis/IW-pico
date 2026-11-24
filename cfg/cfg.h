@@ -1,0 +1,84 @@
+/* IW-pico settings store: two raw flash sectors, newest-valid record wins.
+ *
+ * Records are written alternating between the two sectors, so every save
+ * erases exactly one sector (wear is halved vs. rewrite-in-place and a torn
+ * write can never destroy both generations).  A record is:
+ *
+ *   off 0   u32 magic 'IWPC'
+ *   off 4   u16 version
+ *   off 6   u16 payload length
+ *   off 8   u32 sequence (monotonic, wrap-safe compare)
+ *   off 12  payload
+ *   off 263 u32 CRC-32 of bytes [0,263)  (program length padded to 512 B)
+ *
+ * Hardware independent: the flash is reached through iw_flash_if so the
+ * store is unit-testable on the host against a RAM mock with real NOR-bit
+ * semantics. */
+#ifndef IW_CFG_H
+#define IW_CFG_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Alternate flash sectors holding the settings records. Chosen to stay
+ * clear of a2pico's own credentials sector at
+ * PICO_FLASH_SIZE_BYTES - 2*FLASH_SECTOR_SIZE (0x3FE000 on the 4 MB
+ * pico2_w; 0x1FE000 on a 2 MB part, which iw-pico does not target).
+ * Exposed for tests; the firmware writes nothing else here. */
+#define IW_CFG_SEC_A 0x1FC000u
+#define IW_CFG_SEC_B 0x1FD000u
+#define IW_CFG_SEC_SIZE 4096u
+
+/* Flash access port. erase()/program() mirror the RP2350 bootrom
+ * flash_range_erase / flash_range_program contracts (offsets absolute in
+ * the XIP flash map, program must land on bits that are still 1). */
+typedef struct iw_flash_if {
+    void *ctx;
+    bool (*erase)(void *ctx, uint32_t offset, uint32_t size);
+    bool (*program)(void *ctx, uint32_t offset, const uint8_t *data,
+                    uint32_t len);
+    /* Firmware binds this to the XIP pointer; the host mock to its RAM. */
+    bool (*read)(void *ctx, uint32_t offset, uint8_t *out, uint32_t len);
+} iw_flash_if;
+
+typedef struct iw_cfg {
+    char ssid[33];        /* Wi-Fi SSID, "" = no wireless configured   */
+    char psk[65];         /* WPA2 passphrase (8..63 or empty = open)    */
+    char country[3];      /* 2-letter ISO code, e.g. "US"               */
+    uint32_t ip;          /* static config; ip == 0 means DHCP          */
+    uint32_t gw;
+    uint32_t netmask;
+    char ipp_uri[128];    /* ipp://host[:port][/path]                   */
+    uint8_t page_size;    /* 0 = Letter, 1 = A4                         */
+    uint16_t dpi;         /* 72..1440, must divide 1440                 */
+    uint8_t color_mode;   /* 0 = mono, 1 = color                        */
+    uint8_t pwg_color;    /* 0 = auto, 1 = gray1, 2 = srgb24            */
+    uint8_t auto_lf;      /* auto line feed after CR (DIP SW1-7)        */
+    uint16_t idle_flush_s;/* flush a partial page after N idle seconds  */
+    uint16_t rollback_rows; /* 0 = auto                                 */
+} iw_cfg;
+
+void iw_cfg_default(iw_cfg *c);
+
+/* Field-wise equality (struct padding must never participate). */
+bool iw_cfg_eq(const iw_cfg *a, const iw_cfg *b);
+
+/* Load the newest valid record into *c.  Returns false (and leaves the
+ * factory defaults in *c) when no valid record exists. */
+bool iw_cfg_load(const iw_flash_if *f, iw_cfg *c);
+
+/* Serialize and store c as the newest record.  Returns true when the
+ * record read back afterwards matches c. */
+bool iw_cfg_save(const iw_flash_if *f, const iw_cfg *c);
+
+/* Erase both sectors: the device returns to factory defaults. */
+void iw_cfg_factory(const iw_flash_if *f);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* IW_CFG_H */

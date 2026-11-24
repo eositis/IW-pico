@@ -1,0 +1,69 @@
+/* USB console command parser for iw-pico.
+ *
+ * Deliberately plain C with no pico includes: the parser is exercised by a
+ * host unit test against the RAM mock flash, and only main.cpp binds it to
+ * stdio-USB and the device hooks.
+ *
+ * Grammar (one command per line, first word = verb):
+ *   help
+ *   status
+ *   ssid <name...> | ssid clear          rest-of-line argument
+ *   password <secret...> | password clear
+ *   country XX
+ *   ipp <uri...> | ipp clear
+ *   net dhcp | net static A B C | net
+ *   page letter | page a4
+ *   dpi <72..1440 dividing 1440>
+ *   color mono | color color
+ *   pwgcolor auto | gray1 | srgb24
+ *   autolf on | off
+ *   idle <0..3600 seconds, 0 = never flush>
+ *   rollback <0..2048 rows, 0 = auto>
+ *   factory
+ *   reboot
+ *   test | sample            (reserved for M4/M5 hooks)
+ */
+#ifndef IW_CONSOLE_H
+#define IW_CONSOLE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#include "cfg/cfg.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct iw_console {
+    iw_cfg *cfg;
+    const iw_flash_if *flash;
+
+    /* One whole human-readable message per call. */
+    void (*puts_msg)(void *ctx, const char *msg);
+    void *print_ctx;
+
+    /* Called after a command changed cfg and the store accepted the save
+     * (or after factory erased the store and *cfg holds defaults).
+     * full=true for factory and net-mode class changes that want a
+     * re-initialization; false for value-only tweaks. */
+    void (*after_change)(void *ctx, bool full);
+    void *change_ctx;
+
+    /* Appended to `status` output (runtime stats owned by main). */
+    void (*status_extra)(void *ctx, char *out, size_t cap);
+    void *status_ctx;
+
+    void (*reboot)(void *ctx);
+    void *reboot_ctx;
+} iw_console;
+
+/* Runs one line (no trailing newline). Returns true when a configuration
+ * change was committed to the store (a setter succeeded), false for
+ * queries, errors, and commands like `reboot` that do not change config. */
+bool iw_console_exec(iw_console *c, const char *line);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* IW_CONSOLE_H */

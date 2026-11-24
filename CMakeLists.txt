@@ -44,6 +44,7 @@ if(IW_PICO_FIRMWARE)
     net/transport.cpp
     net/http_ipp.cpp
     net/jobstream.cpp
+    net/lwip_transport.cpp
     cfg/cfg.c)
   target_include_directories(iw-pico PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 
@@ -65,7 +66,13 @@ if(IW_PICO_FIRMWARE)
     hardware_gpio
     hardware_watchdog
     pico_multicore
-    pico_stdlib)
+    pico_stdlib
+    # lwIP NO_SYS=1 serviced by a core-0 async helper (Alarm IRQ).  Pulls
+    # pico_lwip_nosys + cyw43 driver; root dir on the include path supplies
+    # lwipopts.h (SDK feature libs are INTERFACE sources, compiled into
+    # this target, so they see it).  The Lite W runs the radio on PIO1,
+    # which a2pico2.c leaves free when a2_radio is detected.
+    pico_cyw43_arch_lwip_threadsafe_background)
   # The generated PIO header lands in the root build dir and the `a2pico`
   # interface target carries its include dir + ordering (pico_generate_pio_
   # header runs inside the deferred a2pico_init, same as upstream demos).

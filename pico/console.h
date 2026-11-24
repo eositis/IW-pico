@@ -56,6 +56,14 @@ typedef struct iw_console {
 
     void (*reboot)(void *ctx);
     void *reboot_ctx;
+
+    /* Network commands (M4). Both may block for a few seconds on DNS/TCP;
+     * the Apple II side just sees serial backpressure meanwhile.  NULL
+     * (host builds) makes test/sample report "not available". */
+    bool (*probe)(void *ctx, char *out, size_t cap);   /* `test`   */
+    void *probe_ctx;
+    bool (*sample)(void *ctx, char *out, size_t cap);  /* `sample` */
+    void *sample_ctx;
 } iw_console;
 
 /* Runs one line (no trailing newline). Returns true when a configuration

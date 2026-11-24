@@ -373,7 +373,18 @@ bool iw_console_exec(iw_console *c, const char *line) {
         return false;
     }
     if (word("test") || word("sample")) {
-        say(c, "%.*s: not available in this build", (int)n, line);
+        bool isTest = line[0] == 't' || line[0] == 'T';
+        bool (*fn)(void *, char *, size_t) = isTest ? c->probe : c->sample;
+        void *fnctx = isTest ? c->probe_ctx : c->sample_ctx;
+        if (!fn) {
+            say(c, "%.*s: not available in this build", (int)n, line);
+            return false;
+        }
+        char out[192];
+        out[0] = '\0';
+        bool ok = fn(fnctx, out, sizeof out);
+        if (out[0]) say(c, "%s", out);
+        else say(c, ok ? "ok" : "failed");
         return false;
     }
     say(c, "unknown command (try 'help')");

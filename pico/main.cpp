@@ -30,11 +30,21 @@ extern "C" {
 #include "cfg/cfg.h"
 #include "pico/console.h"
 #include "pico/flash_store.h"
+#include "pico/cyw43_arch.h"
+#include "cyw43.h"
+#include "cyw43_country.h"
 }
+
+#include "lwip/dhcp.h"
+#include "lwip/dns.h"
+#include "lwip/ip4_addr.h"
+#include "lwip/netif.h"
 
 #include "iwcore/bandpaper.hpp"
 #include "iwcore/imagewriter.hpp"
+#include "net/http_ipp.h"
 #include "net/jobstream.h"
+#include "net/lwip_transport.h"
 #include "net/transport.h"
 
 namespace {
@@ -54,17 +64,136 @@ uint32_t g_rxBytes = 0;
 bool g_rxActive = false;                    // bytes since last flush check
 int64_t g_lastRxUs = 0;
 
-/* ---------------- M3 stub transport -------------------------------------
- * M4 replaces this with an lwIP-bound iw_transport.  For now every connect
- * fails with IW_ECONN: pages drain and drop, and nothing on the Apple II
- * side can wedge.                                                   */
-iw_err stub_connect(iw_transport *, const char *, uint16_t) { return IW_ECONN; }
-size_t stub_space(iw_transport *) { return 0; }
-iw_err stub_write(iw_transport *, const uint8_t *, size_t) { return IW_ECONN; }
-int stub_read(iw_transport *, uint8_t *, size_t) { return IW_ECONN; }
-void stub_close(iw_transport *) {}
-iw_transport g_stub = {nullptr, stub_connect, stub_space, stub_write,
-                       stub_read, stub_close};
+/* ---------------- network bring-up --------------------------------------
+ * cyw43 runs on the threadsafe-background async context: lwIP is serviced
+ * from a core-0 Alarm IRQ whenever the main loop is not inside
+ * cyw43_arch_lwip_begin()/end().  Core 1 (the Apple II side) never
+ * touches lwIP, and the Apple II merely feels serial backpressure during
+ * connect stalls, which is exactly what a real offline printer does.  */
+enum NetState { NET_OFF, NET_CONNECTING, NET_LINKED, NET_UP };
+bool g_cyw43Inited = false;
+NetState g_netState = NET_OFF;
+absolute_time_t g_netDeadline;    // join / DHCP budget
+absolute_time_t g_netRetry;       // when NET_OFF retries
+uint32_t g_netBackoffMs = 3000;   // 3 s .. 60 s
+bool g_staticApplied = false;
+
+uint32_t cfg_country(void) {
+    char a = g_cfg.country[0], b = g_cfg.country[1];
+    if (!a || !b) return CYW43_COUNTRY_WORLDWIDE;
+    if (a >= 'a' && a <= 'z') a -= 32;
+    if (b >= 'a' && b <= 'z') b -= 32;
+    return CYW43_COUNTRY(a, b, 0);
+}
+
+void net_schedule_retry(void) {
+    g_netState = NET_OFF;
+    g_netRetry = make_timeout_time_ms(g_netBackoffMs);
+    if (g_netBackoffMs < 60000) g_netBackoffMs *= 2;
+}
+
+bool net_start(void) {
+    if (!g_cfg.ssid[0]) { g_netState = NET_OFF; return false; }
+    if (!g_cyw43Inited) {
+        if (cyw43_arch_init_with_country(cfg_country()) != 0) {
+            printf("!! cyw43 init failed; retrying later\r\n");
+            net_schedule_retry();
+            return false;
+        }
+        g_cyw43Inited = true;
+    }
+    uint32_t auth = g_cfg.psk[0] ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN;
+    if (cyw43_arch_wifi_connect_async(g_cfg.ssid,
+                                      g_cfg.psk[0] ? g_cfg.psk : NULL,
+                                      auth) != 0) {
+        printf("!! wifi connect start failed; retrying\r\n");
+        net_schedule_retry();
+        return false;
+    }
+    g_netState = NET_CONNECTING;
+    g_netDeadline = make_timeout_time_ms(20000);
+    printf("net: joining \"%s\"\r\n", g_cfg.ssid);
+    return true;
+}
+
+/* Replace the driver's DHCP addressing with cfg.ip/gw/netmask (DNS
+ * resolver = gateway, the usual home-office forwarder).  Idempotent;
+ * false while netif_default has not materialized yet. */
+bool net_apply_static(void) {
+    bool done = false;
+    cyw43_arch_lwip_begin();
+    struct netif *n = netif_default;
+    if (n != NULL &&
+        ip4_addr_get_u32(netif_ip4_addr(n)) != lwip_htonl(g_cfg.ip)) {
+        ip4_addr_t ip, mk, gw;
+        ip4_addr_set_u32(&ip, lwip_htonl(g_cfg.ip));
+        ip4_addr_set_u32(&mk, lwip_htonl(g_cfg.netmask));
+        ip4_addr_set_u32(&gw, lwip_htonl(g_cfg.gw));
+        dhcp_stop(n);
+        netif_set_down(n);
+        netif_set_addr(n, &ip, &mk, &gw);
+        netif_set_up(n);
+        ip_addr_t dns;
+        IP_ADDR4(&dns, (g_cfg.gw >> 24) & 255, (g_cfg.gw >> 16) & 255,
+                 (g_cfg.gw >> 8) & 255, g_cfg.gw & 255);
+        dns_setserver(0, &dns);
+        done = true;
+    }
+    cyw43_arch_lwip_end();
+    return done;
+}
+
+void net_down_msg(const char *why) {
+    printf("net: %s; retrying\r\n", why);
+    iw_lwip_close_all();   // no pcb may outlive the netif
+    g_staticApplied = false;
+    net_schedule_retry();
+}
+
+/* 1 Hz tick from the main loop. */
+void net_tick(void) {
+    if (!g_cyw43Inited) {
+        if (g_cfg.ssid[0] && time_reached(g_netRetry)) net_start();
+        return;
+    }
+    int ls = cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA);
+    switch (g_netState) {
+    case NET_OFF:
+        if (g_cfg.ssid[0] && time_reached(g_netRetry)) net_start();
+        break;
+    case NET_CONNECTING:
+        if (ls == CYW43_LINK_UP) {
+            g_netState = NET_LINKED;
+            g_netBackoffMs = 3000;
+            g_netDeadline = make_timeout_time_ms(15000);
+            printf("net: associated; %s\r\n", g_cfg.ip ? "static ip" : "dhcp");
+        } else if (ls == CYW43_LINK_BADAUTH) {
+            net_down_msg("auth failed (check password)");
+        } else if (time_reached(g_netDeadline)) {
+            net_down_msg("no join (check ssid/region)");
+        }
+        break;
+    case NET_LINKED:
+        if (g_cfg.ip) {
+            if (net_apply_static()) g_staticApplied = true;
+        }
+        if (iw_lwip_net_ready()) {
+            g_netState = NET_UP;
+            const ip4_addr_t *a = netif_ip4_addr(netif_default);
+            printf("net: up %d.%d.%d.%d\r\n", (int)ip4_addr1(a),
+                   (int)ip4_addr2(a), (int)ip4_addr3(a), (int)ip4_addr4(a));
+        } else if (ls != CYW43_LINK_UP) {
+            net_down_msg("link lost");
+        } else if (time_reached(g_netDeadline)) {
+            net_down_msg("no address (dhcp timeout)");
+        }
+        break;
+    case NET_UP:
+        if (ls != CYW43_LINK_UP || !iw_lwip_net_ready())
+            net_down_msg("link lost");
+        break;
+    }
+}
 
 /* ---------------- geometry ---------------------------------------------- */
 pwg::PageGeom make_geom(const BandPaper &band, const iw_cfg &cfg) {
@@ -84,6 +213,11 @@ pwg::PageGeom make_geom(const BandPaper &band, const iw_cfg &cfg) {
     }
     return g;
 }
+
+/* Job-stream transport: lwIP slot 0, held for the device's lifetime.
+ * iw_lwip_acquire cannot fail at boot (console `test` takes slot 1 only
+ * while it runs). */
+iw_transport *g_net = nullptr;
 
 /* Bring band/printer/jobstream in line with g_cfg. */
 bool reinit_dev(bool full) {
@@ -111,7 +245,7 @@ bool reinit_dev(bool full) {
         g_geom = make_geom(g_band, g_cfg);
     }
     g_printer->setAutoLineFeed(g_cfg.auto_lf != 0);
-    if (!g_jobs.begin(&g_stub, g_cfg.ipp_uri, g_jsRing, sizeof g_jsRing,
+    if (!g_jobs.begin(g_net, g_cfg.ipp_uri, g_jsRing, sizeof g_jsRing,
                       g_jsScratch, sizeof g_jsScratch))
         printf("!! bad ipp uri '%s' (printing disabled)\n", g_cfg.ipp_uri);
     return true;
@@ -122,7 +256,43 @@ void console_puts(void *, const char *msg) {
     printf("%s\r\n", msg);
 }
 
+/* Full radio restart on any networking change (ssid, psk, country, ip
+ * mode).  Runs from a console command — a one-off stall is fine. */
+void net_restart(void) {
+    iw_lwip_close_all();
+    if (g_cyw43Inited) {
+        cyw43_arch_deinit();
+        g_cyw43Inited = false;
+    }
+    g_netState = NET_OFF;
+    g_netBackoffMs = 3000;
+    g_staticApplied = false;
+    if (g_cfg.ssid[0]) {
+        net_start();
+    } else {
+        g_netRetry = make_timeout_time_ms(0);
+        printf("net: disabled (set ssid to enable)\r\n");
+    }
+}
+
 void console_after_change(void *, bool full) {
+    /* The console mutates g_cfg in place; diff the networking fields so
+     * radio-only changes do not force a band-paper rebuild, and vice
+     * versa. */
+    static iw_cfg shadow;
+    static bool shadowInit = false;
+    bool first = !shadowInit;
+    bool netChanged = !shadowInit ||
+                      memcmp(shadow.ssid, g_cfg.ssid, sizeof g_cfg.ssid) ||
+                      memcmp(shadow.psk, g_cfg.psk, sizeof g_cfg.psk) ||
+                      memcmp(shadow.country, g_cfg.country,
+                             sizeof g_cfg.country) ||
+                      shadow.ip != g_cfg.ip || shadow.gw != g_cfg.gw ||
+                      shadow.netmask != g_cfg.netmask;
+    shadow = g_cfg;
+    shadowInit = true;
+    if (netChanged && !first)
+        net_restart();
     reinit_dev(full);
 }
 
@@ -134,13 +304,28 @@ void console_reboot(void *) {
 
 void status_extra(void *, char *out, size_t cap) {
     uint64_t up = time_us_64() / 1000000ull;
+    const char *ns;
+    char ipstr[20] = "";
+    switch (g_netState) {
+    case NET_CONNECTING: ns = "joining"; break;
+    case NET_LINKED:     ns = "no ip";   break;
+    case NET_UP:
+        ns = "up";
+        if (netif_default) {
+            const ip4_addr_t *a = netif_ip4_addr(netif_default);
+            snprintf(ipstr, sizeof ipstr, " %d.%d.%d.%d", (int)ip4_addr1(a),
+                     (int)ip4_addr2(a), (int)ip4_addr3(a), (int)ip4_addr4(a));
+        }
+        break;
+    default:             ns = "off";    break;
+    }
     snprintf(out, cap,
              "up %llus  rx %lu  band live %d  queued %d  drop p%lu/i%lu\r\n"
-             "net stub (M4)  sent %u  failed %u  last http %u  ring %d",
+             "net %s%s  sent %u  failed %u  last http %u  ring %d",
              (unsigned long long)up, (unsigned long)g_rxBytes,
              g_band.liveRows(), g_band.pagesQueued(),
              (unsigned long)g_band.droppedPages(),
-             (unsigned long)g_band.droppedInkRows(),
+             (unsigned long)g_band.droppedInkRows(), ns, ipstr,
              (unsigned)g_jobs.pagesSent(), (unsigned)g_jobs.pagesFailed(),
              (unsigned)g_jobs.lastStatus(), (int)g_jobs.ringPending());
 }
@@ -192,6 +377,182 @@ void check_a2_reset() {
     was_asserted = asserted;
 }
 
+/* ---------------- console `test` and `sample` ----------------------------
+ * Both run inline in the main loop on operator command and may block for
+ * a few seconds (DNS + TCP + HTTP); the Apple II only sees TDRE drop.
+ * They feed the watchdog throughout. */
+
+/* Minimal IPP Get-Printer-Attributes body (RFC 8011 4.2, op 0x000B).  The
+ * reply body is not parsed: a 200 from an IPP endpoint proves host, port
+ * and path are all correct, which is all `test` claims. */
+size_t build_get_attrs(uint8_t *b, size_t cap, const char *uri) {
+    struct Attr {
+        uint8_t tag;
+        const char *name;
+        const char *val; /* NULL => value is uri */
+        size_t vlen;
+    };
+    static const Attr attrs[] = {
+        {0x41, "attributes-charset", "utf-8", 5},
+        {0x42, "attributes-natural-language", "en-us", 5},
+        {0x45, "printer-uri", nullptr, 0},
+        {0x44, "requested-attributes", "printer-name", 12},
+    };
+    size_t ulen = strlen(uri);
+    size_t n = 0;
+    size_t need = 9 + 1 + 1;
+    for (const Attr &a : attrs) {
+        size_t vl = a.val ? a.vlen : ulen;
+        need += 1 + 2 + strlen(a.name) + 2 + vl;
+    }
+    if (ulen > 255 || cap < need) return 0;
+    auto put16 = [&b, &n](uint16_t v) {
+        b[n++] = (uint8_t)(v >> 8);
+        b[n++] = (uint8_t)v;
+    };
+    auto putstr = [&b, &n, &put16](const char *s, size_t len) {
+        put16((uint16_t)len);
+        memcpy(b + n, s, len);
+        n += len;
+    };
+    put16(0x0101);                       /* version 1.1 */
+    put16(0x000B);                       /* Get-Printer-Attributes */
+    put16(0); put16(1);                  /* request id 1 */
+    b[n++] = 0x01;                       /* begin-attribute-group */
+    for (const Attr &a : attrs) {
+        b[n++] = a.tag;
+        putstr(a.name, strlen(a.name));
+        if (a.val) putstr(a.val, a.vlen);
+        else putstr(uri, ulen);
+    }
+    b[n++] = 0x03;                       /* end-of-attributes */
+    return n;
+}
+
+/* Write it all or die trying (bounded). */
+bool net_write_all(iw_transport *t, const uint8_t *data, size_t len,
+                   uint32_t budgetMs) {
+    absolute_time_t dl = make_timeout_time_ms(budgetMs);
+    size_t off = 0;
+    while (off < len) {
+        iw_err w = t->write(t, data + off, len - off);
+        if (w == IW_OK) return true; /* transport is all-or-nothing */
+        if (w != IW_EAGAIN) return false;
+        if (time_reached(dl)) return false;
+        sleep_ms(2);
+        watchdog_update();
+    }
+    return true;
+}
+
+bool console_probe(void *, char *out, size_t cap) {
+    if (!iw_lwip_net_ready()) {
+        snprintf(out, cap, "test: net down (%s)",
+                 g_netState == NET_CONNECTING ? "joining"
+                 : g_netState == NET_LINKED   ? "no ip"
+                                              : "off");
+        return false;
+    }
+    char host[64], path[96];
+    uint16_t port = 631;
+    if (iw_uri_split(g_cfg.ipp_uri, host, sizeof host, &port, path,
+                     sizeof path) != IW_OK) {
+        snprintf(out, cap, "test: bad ipp uri '%s'", g_cfg.ipp_uri);
+        return false;
+    }
+    iw_transport *t = iw_lwip_acquire();
+    if (!t) {
+        snprintf(out, cap, "test: both transports busy");
+        return false;
+    }
+    int64_t t0 = time_us_64();
+    iw_err e = t->connect(t, host, port);
+    if (e != IW_OK) {
+        snprintf(out, cap, "test: connect %s:%u failed (%d)", host,
+                 (unsigned)port, (int)e);
+        iw_lwip_release(t);
+        return false;
+    }
+    uint8_t body[384];
+    size_t blen = build_get_attrs(body, sizeof body, g_cfg.ipp_uri);
+    char head[320];
+    int hn = snprintf(head, sizeof head,
+                      "POST %s HTTP/1.1\r\nHost: %s:%u\r\n"
+                      "User-Agent: iw-pico\r\n"
+                      "Content-Type: application/ipp\r\n"
+                      "Content-Length: %u\r\nConnection: close\r\n\r\n",
+                      path, host, (unsigned)port, (unsigned)blen);
+    bool ok = blen > 0 && hn > 0 && (size_t)hn < sizeof head &&
+              net_write_all(t, (const uint8_t *)head, (size_t)hn, 4000) &&
+              net_write_all(t, body, blen, 4000);
+
+    iw_http_resp r;
+    iw_http_resp_init(&r);
+    bool bad = false;
+    absolute_time_t dl = make_timeout_time_ms(8000);
+    while (ok && !r.complete && !bad) {
+        uint8_t buf[128];
+        int n = t->read(t, buf, sizeof buf);
+        if (n > 0) {
+            for (int i = 0; i < n && !r.complete; i++)
+                if (iw_http_resp_byte(&r, buf[i]) != IW_OK) {
+                    bad = true;
+                    break;
+                }
+        } else if (n == 0) {
+            break; /* peer closed; complete may already be set */
+        } else if (n != IW_EAGAIN || time_reached(dl)) {
+            ok = false;
+            break;
+        } else {
+            sleep_ms(2);
+            watchdog_update();
+        }
+    }
+    int ms = (int)((time_us_64() - t0) / 1000);
+    if (r.complete && !bad)
+        snprintf(out, cap, "test: %s:%u -> http %u (%d ms)%s", host,
+                 (unsigned)port, (unsigned)r.status, ms,
+                 r.ok ? "" : " [non-2xx]");
+    else
+        snprintf(out, cap, "test: %s:%u -> %s (%d ms)", host, (unsigned)port,
+                 ok ? "truncated response" : "write failed", ms);
+    ok = ok && !bad && r.complete && r.ok;
+    iw_lwip_release(t);
+    return ok;
+}
+
+/* Print a canned self-test page through the normal pipeline. */
+bool console_sample(void *, char *out, size_t cap) {
+    if (g_jobs.ringPending() || g_band.streamActive()) {
+        snprintf(out, cap, "sample: busy (job in flight)");
+        return false;
+    }
+    if (g_rxActive) {
+        snprintf(out, cap, "sample: Apple II page in progress");
+        return false;
+    }
+    static const char *lines[] = {
+        "iw-pico self-test\r\n",
+        "01234567890123456789012345678901234567890123456789012345678901234"
+        "567890123456789\r\n",
+        "The quick brown fox jumps over the lazy dog.\r\n",
+        "abcdefghijklmnopqrstuvwxyz !@#$%^&*()\r\n",
+    };
+    const uint8_t esc_at[2] = {0x1b, '@'};
+    g_printer->write(esc_at, sizeof esc_at);
+    for (const char *s : lines)
+        g_printer->write((const uint8_t *)s, strlen(s));
+    const uint8_t ff = 0x0c;
+    g_printer->write(&ff, 1);
+    g_printer->finish();
+    g_band.finish();
+    snprintf(out, cap, "sample: queued %d page(s) (%s)",
+             g_band.pagesQueued(),
+             iw_lwip_net_ready() ? "sending" : "held: net down");
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -200,6 +561,8 @@ int main() {
     watchdog_enable(2000, true);
 
     iw_cfg_load(iw_flash_store(), &g_cfg);
+
+    g_net = iw_lwip_acquire();  // slot 0 for the job stream
 
     static ImageWriter printer(&g_band);
     g_printer = &printer;
@@ -219,6 +582,10 @@ int main() {
     con.status_ctx = nullptr;
     con.reboot = console_reboot;
     con.reboot_ctx = nullptr;
+    con.probe = console_probe;
+    con.probe_ctx = nullptr;
+    con.sample = console_sample;
+    con.sample_ctx = nullptr;
 
     a2pico_init(board);
     if (a2pico_led() >= 0) {  // not present on the Lite W
@@ -231,6 +598,12 @@ int main() {
     printf("band: %dx%dpx @%udpi %s, ring %d slots\r\n", g_band.widthPx(),
            g_band.heightPx(), g_band.dpi(), g_band.planes() > 1 ? "color" : "mono",
            g_band.ringSlots());
+    if (g_cfg.ssid[0]) {
+        net_start();
+    } else {
+        printf("net: no ssid configured (console: `ssid`... then `password`)\r\n");
+        g_netRetry = make_timeout_time_ms(0);
+    }
 
     int64_t last_us = time_us_64();
     for (;;) {
@@ -273,15 +646,21 @@ int main() {
             g_band.finish();
         }
 
-        /* 4. Stream closed pages out (non-blocking). */
-        if (g_band.streamActive() || g_band.pagesQueued())
+        /* 4. Stream closed pages out (non-blocking).  Gated on net so an
+         * unconfigured radio cannot stall the loop; a page queued while
+         * offline waits for the link (band drops pages if it overflows). */
+        if ((g_band.streamActive() || g_band.pagesQueued()) &&
+            iw_lwip_net_ready())
             g_jobs.page(&g_band, g_geom);
 
         /* 5. Console + Apple II reset watch. */
         console_poll();
         check_a2_reset();
 
-        if (now - last_us > 1000000)
-            last_us = now;  // hook for M4's 1 Hz network tick
+        /* 6. 1 Hz network tick. */
+        if (now - last_us >= 1000000) {
+            last_us = now;
+            net_tick();
+        }
     }
 }

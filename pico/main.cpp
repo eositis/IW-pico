@@ -98,18 +98,23 @@ void net_schedule_retry(void) {
 bool net_start(void) {
     if (!g_cfg.ssid[0]) { g_netState = NET_OFF; return false; }
     if (!g_cyw43Inited) {
-        if (cyw43_arch_init_with_country(cfg_country()) != 0) {
-            printf("!! cyw43 init failed; retrying later\r\n");
+        int e = cyw43_arch_init_with_country(cfg_country());
+        if (e != 0) {
+            printf("!! cyw43 init failed (%d); retrying later\r\n", e);
             net_schedule_retry();
             return false;
         }
+        /* Powers up the STA interface.  Without this cyw43_wifi_join
+         * answers -EPERM before it ever looks at the credentials. */
+        cyw43_arch_enable_sta_mode();
         g_cyw43Inited = true;
     }
     uint32_t auth = g_cfg.psk[0] ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN;
-    if (cyw43_arch_wifi_connect_async(g_cfg.ssid,
-                                      g_cfg.psk[0] ? g_cfg.psk : NULL,
-                                      auth) != 0) {
-        printf("!! wifi connect start failed; retrying\r\n");
+    int e = cyw43_arch_wifi_connect_async(g_cfg.ssid,
+                                          g_cfg.psk[0] ? g_cfg.psk : NULL,
+                                          auth);
+    if (e != 0) {
+        printf("!! wifi connect start failed (%d); retrying\r\n", e);
         net_schedule_retry();
         return false;
     }

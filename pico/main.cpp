@@ -95,19 +95,26 @@ void net_schedule_retry(void) {
     if (g_netBackoffMs < 60000) g_netBackoffMs *= 2;
 }
 
+/* Load wl firmware and bring the STA interface up, once.  Without an
+ * active STA, cyw43_wifi_join answers -EPERM before it ever looks at
+ * the credentials. */
+bool net_ensure_radio(void) {
+    if (g_cyw43Inited) return true;
+    int e = cyw43_arch_init_with_country(cfg_country());
+    if (e != 0) {
+        printf("!! cyw43 init failed (%d)\r\n", e);
+        return false;
+    }
+    cyw43_arch_enable_sta_mode();
+    g_cyw43Inited = true;
+    return true;
+}
+
 bool net_start(void) {
     if (!g_cfg.ssid[0]) { g_netState = NET_OFF; return false; }
-    if (!g_cyw43Inited) {
-        int e = cyw43_arch_init_with_country(cfg_country());
-        if (e != 0) {
-            printf("!! cyw43 init failed (%d); retrying later\r\n", e);
-            net_schedule_retry();
-            return false;
-        }
-        /* Powers up the STA interface.  Without this cyw43_wifi_join
-         * answers -EPERM before it ever looks at the credentials. */
-        cyw43_arch_enable_sta_mode();
-        g_cyw43Inited = true;
+    if (!net_ensure_radio()) {
+        net_schedule_retry();
+        return false;
     }
     uint32_t auth = g_cfg.psk[0] ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN;
     int e = cyw43_arch_wifi_connect_async(g_cfg.ssid,
@@ -478,6 +485,104 @@ bool net_write_all(iw_transport *t, const uint8_t *data, size_t len,
     return true;
 }
 
+/* console `scan`: active 2.4 GHz survey.  The result callback may fire
+ * from async-pool context, so it only appends to static data; the main
+ * loop formats the report after the scan finishes. */
+namespace {
+struct ScanSlot {
+    uint8_t bssid[6];
+    char ssid[40];
+    int ch;
+    int rssi;
+    bool open_net;
+};
+struct ScanState {
+    ScanSlot slot[8];
+    int n;
+    int dup_skip;
+};
+ScanState g_scan;
+
+int scan_cb(void *, const cyw43_ev_scan_result_t *r) {
+    ScanState &s = g_scan;
+    for (int i = 0; i < s.n; i++)
+        if (!memcmp(s.slot[i].bssid, r->bssid, 6)) {
+            s.dup_skip++;
+            return 0;
+        }
+    if (s.n >= 8) {
+        s.dup_skip++;
+        return 0;
+    }
+    ScanSlot &sl = s.slot[s.n++];
+    memcpy(sl.bssid, r->bssid, 6);
+    int j = 0;
+    for (uint8_t k = 0; k < r->ssid_len && j < 32; k++) {
+        char c = (char)r->ssid[k];
+        sl.ssid[j++] = (c >= 32 && c < 127) ? c : '?';
+    }
+    sl.ssid[j] = '\0';
+    sl.ch = r->channel;
+    sl.rssi = r->rssi;
+    sl.open_net = (r->auth_mode == 0);
+    return 0;
+}
+}  // namespace
+
+bool console_scan(void *, char *out, size_t cap) {
+    if (!net_ensure_radio()) {
+        snprintf(out, cap, "scan: cyw43 unavailable");
+        return false;
+    }
+    /* The wl must be idle to scan: stop any join attempt and park the
+     * connect state machine; net_tick rejoins a few seconds later. */
+    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+    g_netState = NET_OFF;
+
+    memset(&g_scan, 0, sizeof g_scan);
+    cyw43_wifi_scan_options_t opts;
+    memset(&opts, 0, sizeof opts);   /* ssid_len 0 = all, active */
+    int e = cyw43_wifi_scan(&cyw43_state, &opts, NULL, scan_cb);
+    if (e != 0) {
+        snprintf(out, cap, "scan: start failed (%d)", e);
+        net_schedule_retry();
+        return false;
+    }
+    absolute_time_t until = make_timeout_time_ms(9000);
+    while (cyw43_wifi_scan_active(&cyw43_state) && !time_reached(until)) {
+        watchdog_update();
+        sleep_ms(5);
+    }
+    bool timed = cyw43_wifi_scan_active(&cyw43_state);
+    g_netBackoffMs = 3000;   /* user-initiated probe: rejoin promptly */
+    net_schedule_retry();
+
+    int off = snprintf(out, cap, "scan: %d %s%s", g_scan.n,
+                       g_scan.n == 1 ? "network" : "networks",
+                       timed ? " (scan incomplete)" : "");
+    if (off < 0) off = 0;
+    if ((size_t)off > cap - 1) off = (int)cap - 1;
+    for (int i = 0; i < g_scan.n; i++) {
+        if ((size_t)off >= cap - 1) {
+            snprintf(out + cap - 5, 5, " ...");
+            off = (int)cap - 1;
+            break;
+        }
+        ScanSlot &sl = g_scan.slot[i];
+        off += snprintf(out + off, cap - (size_t)off, "\r\n  %s%s%s ch%d %+ddBm %s",
+                        sl.ssid[0] ? "\"" : "<hidden", sl.ssid,
+                        sl.ssid[0] ? "\"" : ">", sl.ch, sl.rssi,
+                        sl.open_net ? "open" : "secured");
+        if (off < 0) off = 0;
+        if ((size_t)off > cap - 1) off = (int)cap - 1;
+    }
+    if (g_scan.n == 0 && (size_t)off < cap - 1)
+        snprintf(out + off, cap - (size_t)off, " (2.4ghz only, country chs)");
+    else if (g_scan.dup_skip && (size_t)off < cap - 1)
+        snprintf(out + off, cap - (size_t)off, " (+%d more)", g_scan.dup_skip);
+    return !timed;
+}
+
 bool console_probe(void *, char *out, size_t cap) {
     if (!iw_lwip_net_ready()) {
         snprintf(out, cap, "test: net down (%s)",
@@ -619,6 +724,8 @@ int main() {
     con.probe_ctx = nullptr;
     con.sample = console_sample;
     con.sample_ctx = nullptr;
+    con.scan = console_scan;
+    con.scan_ctx = nullptr;
 
     a2pico_init(board);
     if (a2pico_led() >= 0) {  // not present on the Lite W

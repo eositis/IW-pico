@@ -63,9 +63,19 @@ sample    → sample: queued 1 page(s) (sending)   ← a page should print
   IPP (no TLS) only.
 
 **Wi-Fi notes:** 2.4 GHz only (CYW43); WPA2-PSK (mixed mode) networks;
-`country` must match your legal WLAN domain. Prefer IP addresses in
+`country` must match your legal WLAN domain. WPA3-**only** or
+"management frame protection: required" networks will not associate —
+use WPA2/WPA3 transition mode. Prefer IP addresses in
 the URI: with a static IP config the card uses the **gateway as its
 DNS server**, so hostnames only resolve if your gateway does DNS.
+
+**If joining fails**, the console names the reason (and `scan` lists
+what the radio actually hears): `ssid not found` → 5 GHz-only or
+hidden SSID, typo, or AP on channel 12/13 outside your `country`
+(e.g. US scans 1–11; `country DE` allows 1–13); `auth failed` → wrong
+password; `AP rejected join` → WPA3-only/PMF setting; `still
+scanning/associating` → handshake stall or dead event path (run
+`scan`: if even an open hotspot is invisible, it is board-side).
 
 ### Static IP
 
@@ -125,7 +135,7 @@ colors (e.g. software that emits `ESC K 1..4`).
 
 ```
 help status ssid password country ipp net page dpi color
-     pwgcolor autolf idle rollback factory reboot test sample
+     pwgcolor autolf idle rollback factory reboot test scan sample
 ```
 
 | Command | Effect |
@@ -146,6 +156,7 @@ help status ssid password country ipp net page dpi color
 | `reboot` | warm reboot (`net` changes already re-init themselves) |
 | `test` | IPP probe against the configured printer, HTTP status + ms |
 | `sample` | queue a canned self-test page through the pipeline |
+| `scan` | active 2.4 GHz survey: name, channel, RSSI, open/secured per AP (pauses the join for a few seconds, then rejoins) |
 
 Invalid input is rejected with a `usage:`/`invalid:` message and is
 **not** stored; a failed flash write rolls the setting back and says

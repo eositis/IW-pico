@@ -97,6 +97,8 @@ fault injection, 100-page soak).
    Watch `net: up 192.168.1.123`, then verify with `test` (sends an IPP
    Get-Printer-Attributes probe and reports the HTTP status) and `sample`
    (queues a canned self-test page through the real print pipeline).
+   If joining fails, the reason is printed; `scan` lists nearby 2.4 GHz
+   networks so you can see what the radio actually hears.
 
 3. On the Apple II, select the card's slot as the printer (e.g. `Pr#7`
    from Applesoft, or the slot's printer driver) with any software that

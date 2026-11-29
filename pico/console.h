@@ -22,6 +22,7 @@
  *   factory
  *   reboot
  *   test | sample            (reserved for M4/M5 hooks)
+ *   scan                     list nearby 2.4 GHz networks (wifi hook)
  */
 #ifndef IW_CONSOLE_H
 #define IW_CONSOLE_H
@@ -64,6 +65,10 @@ typedef struct iw_console {
     void *probe_ctx;
     bool (*sample)(void *ctx, char *out, size_t cap);  /* `sample` */
     void *sample_ctx;
+    /* `scan`: active 2.4 GHz survey, one report per distinct AP.  May
+     * pause the join state machine for a few seconds. */
+    bool (*scan)(void *ctx, char *out, size_t cap);
+    void *scan_ctx;
 } iw_console;
 
 /* Runs one line (no trailing newline). Returns true when a configuration

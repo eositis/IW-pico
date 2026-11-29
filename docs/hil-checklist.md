@@ -54,7 +54,9 @@ country <XX>
 - [ ] `status` shows `net up` and an address; the address answers
       `ping` from a laptop on the same LAN
 
-Failures: `assoc fail` → PSK/country/5 GHz; `no ip` forever → DHCP
+Failures: `ssid not found` → 5 GHz/hidden/typo (confirm with `scan`);
+`auth failed` → wrong PSK; `AP rejected join` → WPA3-only/PMF router
+setting; `no ip` forever → DHCP
 range exhausted / MAC filtering (`net static …` to bypass).
 
 ## 4. Printer reachability

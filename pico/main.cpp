@@ -119,7 +119,7 @@ bool net_start(void) {
         return false;
     }
     g_netState = NET_CONNECTING;
-    g_netDeadline = make_timeout_time_ms(20000);
+    g_netDeadline = make_timeout_time_ms(25000);
     printf("net: joining \"%s\"\r\n", g_cfg.ssid);
     return true;
 }
@@ -159,6 +159,21 @@ void net_down_msg(const char *why) {
 }
 
 /* 1 Hz tick from the main loop. */
+/* cyw43 link status -> short words, so a failed join says what the
+ * radio actually saw instead of guessing. */
+static const char *link_word(int ls) {
+    switch (ls) {
+    case CYW43_LINK_DOWN:   return "idle";
+    case CYW43_LINK_JOIN:   return "still scanning/associating";
+    case CYW43_LINK_NOIP:   return "associated, waiting ip";
+    case CYW43_LINK_UP:     return "up";
+    case CYW43_LINK_FAIL:   return "AP rejected join (wpa3-only/pmf/psk?)";
+    case CYW43_LINK_NONET:  return "ssid not found (5ghz-only/hidden/typo?)";
+    case CYW43_LINK_BADAUTH: return "auth failed (check password)";
+    default:                return "unknown";
+    }
+}
+
 void net_tick(void) {
     if (!g_cyw43Inited) {
         if (g_cfg.ssid[0] && time_reached(g_netRetry)) net_start();
@@ -177,8 +192,12 @@ void net_tick(void) {
             printf("net: associated; %s\r\n", g_cfg.ip ? "static ip" : "dhcp");
         } else if (ls == CYW43_LINK_BADAUTH) {
             net_down_msg("auth failed (check password)");
+        } else if (ls == CYW43_LINK_NONET) {
+            net_down_msg("ssid not found (5ghz-only/hidden/wrong ssid)");
         } else if (time_reached(g_netDeadline)) {
-            net_down_msg("no join (check ssid/region)");
+            char why[80];
+            snprintf(why, sizeof why, "no join (%s)", link_word(ls));
+            net_down_msg(why);
         }
         break;
     case NET_LINKED:

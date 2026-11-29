@@ -73,9 +73,12 @@ DNS server**, so hostnames only resolve if your gateway does DNS.
 what the radio actually hears): `ssid not found` → 5 GHz-only or
 hidden SSID, typo, or AP on channel 12/13 outside your `country`
 (e.g. US scans 1–11; `country DE` allows 1–13); `auth failed` → wrong
-password; `AP rejected join` → WPA3-only/PMF setting; `still
-scanning/associating` → handshake stall or dead event path (run
-`scan`: if even an open hotspot is invisible, it is board-side).
+password; `AP rejected join` → WPA3-only/PMF setting; a join that
+just times out now names the rung it stalled on — `auth never acked`
+(AP ignoring the card: router client-lockout after repeated bad
+passwords — power-cycle the router and let the card sit), `assoc
+never acked` (PMF), or `handshake stuck` (EAPOL blocked); `scan`
+lists what the radio hears.
 
 ### Static IP
 

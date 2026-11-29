@@ -116,6 +116,11 @@ bool net_start(void) {
         net_schedule_retry();
         return false;
     }
+    /* Drop any half-dead session first.  Retrying join straight after a
+     * BADAUTH or a stall otherwise carries AP- and wl-side residue that
+     * can make the next attempt get silently ignored (the classic pico-w
+     * retry idiom is disconnect-then-connect). */
+    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
     uint32_t auth = g_cfg.psk[0] ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN;
     int e = cyw43_arch_wifi_connect_async(g_cfg.ssid,
                                           g_cfg.psk[0] ? g_cfg.psk : NULL,
@@ -181,6 +186,15 @@ static const char *link_word(int ls) {
     }
 }
 
+/* While a join sits at CYW43_LINK_JOIN, the raw driver bits say which
+ * rung of the ladder the AP last acknowledged:
+ * scan -> (0x200) auth -> (0x400) assoc -> (0x800) keyed. */
+static const char *stall_step(uint32_t js) {
+    if (!(js & 0x0200)) return "auth never acked (ap lockout?)";
+    if (!(js & 0x0400)) return "assoc never acked (pmf-required?)";
+    return "handshake stuck (eapol blocked?)";
+}
+
 void net_tick(void) {
     if (!g_cyw43Inited) {
         if (g_cfg.ssid[0] && time_reached(g_netRetry)) net_start();
@@ -202,8 +216,17 @@ void net_tick(void) {
         } else if (ls == CYW43_LINK_NONET) {
             net_down_msg("ssid not found (5ghz-only/hidden/wrong ssid)");
         } else if (time_reached(g_netDeadline)) {
-            char why[80];
-            snprintf(why, sizeof why, "no join (%s)", link_word(ls));
+            char why[96];
+            if (ls == CYW43_LINK_JOIN) {
+                cyw43_arch_lwip_begin();
+                uint32_t js = cyw43_state.wifi_join_state;
+                cyw43_arch_lwip_end();
+                snprintf(why, sizeof why, "no join (%s 0x%04x)",
+                         stall_step(js), (unsigned)js);
+                if (g_netBackoffMs < 30000) g_netBackoffMs = 30000;
+            } else {
+                snprintf(why, sizeof why, "no join (%s)", link_word(ls));
+            }
             net_down_msg(why);
         }
         break;

@@ -176,7 +176,7 @@ bool iw_console_exec(iw_console *c, const char *line) {
         say(c,
             "cmds: help status ssid password country ipp net page dpi color\n"
             "      pwgcolor autolf idle rollback factory reboot test scan\n"
-            "      sample");
+            "      join sample");
         return false;
     }
     if (word("status")) {
@@ -399,6 +399,20 @@ bool iw_console_exec(iw_console *c, const char *line) {
         char out[384];
         out[0] = '\0';
         bool ok = c->scan(c->scan_ctx, out, sizeof out);
+        if (out[0]) say(c, "%s", out);
+        else say(c, ok ? "ok" : "failed");
+        return false;
+    }
+    if (word("join")) {
+        if (!c->join) {
+            say(c, "join: not available in this build");
+            return false;
+        }
+        char arg[16];
+        rest_arg(rest, arg, sizeof arg);
+        char out[192];
+        out[0] = '\0';
+        bool ok = c->join(c->join_ctx, arg, out, sizeof out);
         if (out[0]) say(c, "%s", out);
         else say(c, ok ? "ok" : "failed");
         return false;

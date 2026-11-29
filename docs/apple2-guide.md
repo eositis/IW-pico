@@ -78,7 +78,9 @@ just times out now names the rung it stalled on — `auth never acked`
 (AP ignoring the card: router client-lockout after repeated bad
 passwords — power-cycle the router and let the card sit), `assoc
 never acked` (PMF), or `handshake stuck` (EAPOL blocked); `scan`
-lists what the radio hears.
+lists what the radio hears, and `join <n>` then points the join
+straight at that AP's bssid+channel — worth one try on any network
+that stalls at `auth never acked` despite a strong scan signal.
 
 ### Static IP
 
@@ -138,7 +140,7 @@ colors (e.g. software that emits `ESC K 1..4`).
 
 ```
 help status ssid password country ipp net page dpi color
-     pwgcolor autolf idle rollback factory reboot test scan sample
+     pwgcolor autolf idle rollback factory reboot test scan join sample
 ```
 
 | Command | Effect |
@@ -160,6 +162,7 @@ help status ssid password country ipp net page dpi color
 | `test` | IPP probe against the configured printer, HTTP status + ms |
 | `sample` | queue a canned self-test page through the pipeline |
 | `scan` | active 2.4 GHz survey: name, channel, RSSI, open/secured per AP (pauses the join for a few seconds, then rejoins) |
+| `join <n>` | anchor-join the n-th network from the last `scan` (explicit bssid+channel, skipping the driver's internal select) |
 
 Invalid input is rejected with a `usage:`/`invalid:` message and is
 **not** stored; a failed flash write rolls the setting back and says

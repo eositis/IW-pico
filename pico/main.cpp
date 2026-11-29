@@ -592,7 +592,8 @@ bool console_scan(void *, char *out, size_t cap) {
             break;
         }
         ScanSlot &sl = g_scan.slot[i];
-        off += snprintf(out + off, cap - (size_t)off, "\r\n  %s%s%s ch%d %+ddBm %s",
+        off += snprintf(out + off, cap - (size_t)off,
+                        "\r\n  %d %s%s%s ch%d %+ddBm %s", i + 1,
                         sl.ssid[0] ? "\"" : "<hidden", sl.ssid,
                         sl.ssid[0] ? "\"" : ">", sl.ch, sl.rssi,
                         sl.open_net ? "open" : "secured");
@@ -604,6 +605,49 @@ bool console_scan(void *, char *out, size_t cap) {
     else if (g_scan.dup_skip && (size_t)off < cap - 1)
         snprintf(out + off, cap - (size_t)off, " (+%d more)", g_scan.dup_skip);
     return !timed;
+}
+
+/* Anchor join: point the driver straight at a scanned bssid+channel,
+ * bypassing the firmware's internal scan-and-select that runs inside a
+ * regular join.  Diagnoses and dodges join flows that stall silently
+ * against an AP the scan sees clearly; net_tick then watches the result
+ * through its normal CONNECTING path (25 s, reason lines, retry). */
+bool console_join(void *, const char *arg, char *out, size_t cap) {
+    if (!g_cfg.ssid[0])
+        snprintf(out, cap, "join: ssid not configured");
+    else if (!net_ensure_radio())
+        snprintf(out, cap, "join: cyw43 unavailable");
+    else {
+        int n = (arg[0] >= '1' && arg[0] <= '9' && !arg[1]) ? arg[0] - '0'
+                                                            : 0;
+        if (n < 1 || n > g_scan.n)
+            snprintf(out, cap, "join: scan first, then join <1-%d>",
+                     g_scan.n);
+        else {
+            ScanSlot &sl = g_scan.slot[n - 1];
+            uint32_t auth = g_cfg.psk[0] ? CYW43_AUTH_WPA2_AES_PSK
+                                         : CYW43_AUTH_OPEN;
+            cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+            int e = cyw43_wifi_join(
+                &cyw43_state, strlen(g_cfg.ssid),
+                (const uint8_t *)g_cfg.ssid, strlen(g_cfg.psk),
+                (const uint8_t *)g_cfg.psk, auth, sl.bssid, (uint32_t)sl.ch);
+            if (e) {
+                snprintf(out, cap, "join: bcmd failed (%d)", e);
+                g_netBackoffMs = 3000;
+                net_schedule_retry();
+            } else {
+                g_netState = NET_CONNECTING;
+                g_netDeadline = make_timeout_time_ms(25000);
+                snprintf(out, cap,
+                         "join: %02x:%02x:%02x:%02x:%02x:%02x ch%d, "
+                         "watching 25 s",
+                         sl.bssid[0], sl.bssid[1], sl.bssid[2], sl.bssid[3],
+                         sl.bssid[4], sl.bssid[5], sl.ch);
+            }
+        }
+    }
+    return out[0] != '\0';
 }
 
 bool console_probe(void *, char *out, size_t cap) {
@@ -749,6 +793,8 @@ int main() {
     con.sample_ctx = nullptr;
     con.scan = console_scan;
     con.scan_ctx = nullptr;
+    con.join = console_join;
+    con.join_ctx = nullptr;
 
     a2pico_init(board);
     if (a2pico_led() >= 0) {  // not present on the Lite W

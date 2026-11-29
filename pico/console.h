@@ -23,6 +23,7 @@
  *   reboot
  *   test | sample            (reserved for M4/M5 hooks)
  *   scan                     list nearby 2.4 GHz networks (wifi hook)
+ *   join <n>                 anchor-join scan result n (wifi hook)
  */
 #ifndef IW_CONSOLE_H
 #define IW_CONSOLE_H
@@ -69,6 +70,13 @@ typedef struct iw_console {
      * pause the join state machine for a few seconds. */
     bool (*scan)(void *ctx, char *out, size_t cap);
     void *scan_ctx;
+    /* `join <n>`: direct 802.11 join at the nth AP from the last `scan`
+     * (explicit bssid+channel), skipping the firmware's internal
+     * scan-and-select.  Try it when auth/handshake times out against a
+     * network the scan sees clearly.  arg is the typed number (may be
+     * empty -> usage). */
+    bool (*join)(void *ctx, const char *arg, char *out, size_t cap);
+    void *join_ctx;
 } iw_console;
 
 /* Runs one line (no trailing newline). Returns true when a configuration

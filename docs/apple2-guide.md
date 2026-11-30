@@ -59,28 +59,43 @@ sample    → sample: queued 1 page(s) (sending)   ← a page should print
 * **Printer's own queue**: most network laser printers answer directly
   at `ipp://<address>/ipp/print` or `ipp://<address>/ipp/printer`.
 * Port defaults to 631, path to `/`; URI form is
-  `ipp://host[:port][/path]`, max 127 chars, no `ipp(s)://` — plain
-  IPP (no TLS) only.
+  `ipp[s]://host[:port][/path]`, max 127 chars.
 
-**Wi-Fi notes:** 2.4 GHz only (CYW43); WPA2-PSK (mixed mode) networks;
-`country` must match your legal WLAN domain. WPA3-**only** or
-"management frame protection: required" networks will not associate —
-use WPA2/WPA3 transition mode. Prefer IP addresses in
-the URI: with a static IP config the card uses the **gateway as its
-DNS server**, so hostnames only resolve if your gateway does DNS.
+**TLS (ipps).** Many current printers (Epson, and newer HP, Brother,
+Canon firmware) refuse plain IPP and answer every request with
+`426 Upgrade Required`. You do not need to do anything special: keep
+the normal `ipp ipp://host/...` setting. Before the first page the
+card sends one small plain request, and if the printer answers 426 it
+switches to TLS (direct TLS 1.2 on the same port) and logs
+`net: printer requires TLS (http 426); using ipps`. `status` shows
+`tls on`; `test` reports both attempts. Setting `ipp ipps://host/...`
+explicitly skips the detection. The printer's certificate is **not
+verified** (printers ship self-signed certificates and there is no CA to
+check against), so the link is encrypted but the printer's identity is
+not authenticated. A TLS connection costs about 30 KB of RAM and 1–3 s
+for the handshake on each new connection (every page when the printer
+closes idle connections).
+
+**Wi-Fi notes:** 2.4 GHz only (CYW43). A join tries WPA2-PSK, then
+WPA3-SAE, then WPA/WPA2 mixed, and stays with whichever suite
+associates. USB power is enough — the card does not have to be in the
+Apple II to join. `country` must match your legal WLAN domain. Prefer
+IP addresses in the URI: with a static IP config the card uses the
+**gateway as its DNS server**, so hostnames only resolve if your
+gateway does DNS.
 
 **If joining fails**, the console names the reason (and `scan` lists
 what the radio actually hears): `ssid not found` → 5 GHz-only or
 hidden SSID, typo, or AP on channel 12/13 outside your `country`
-(e.g. US scans 1–11; `country DE` allows 1–13); `auth failed` → wrong
-password; `AP rejected join` → WPA3-only/PMF setting; a join that
-just times out now names the rung it stalled on — `auth never acked`
-(AP ignoring the card: router client-lockout after repeated bad
-passwords — power-cycle the router and let the card sit), `assoc
-never acked` (PMF), or `handshake stuck` (EAPOL blocked); `scan`
-lists what the radio hears, and `join <n>` then points the join
-straight at that AP's bssid+channel — worth one try on any network
-that stalls at `auth never acked` despite a strong scan signal.
+(e.g. US scans 1–11; `country DE` allows 1–13); `auth failed on wpa2`
+→ wrong password for that suite, and the next retry uses another;
+`AP rejected join` → the AP refused the association; a timeout names
+the rung it stalled on — `auth never acked` (the AP never answered;
+the next retry switches suite, which is what a WPA3-only network
+needs), `assoc never acked` (PMF), or `handshake stuck` (EAPOL
+blocked). If all three suites stall the same way, power-cycle the AP
+in case it locked the card out. `join <n>` after `scan` points the
+join straight at that AP's bssid+channel.
 
 ### Static IP
 

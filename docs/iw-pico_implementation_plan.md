@@ -55,7 +55,7 @@ Per page: PWG 5102.4 FileHeader(2048) + PageHeader(2048) + rows(BytesPerRow×Row
 E. IPP client + job stream (net/)
 Hand‑rolled IPP/1.0 binary encoder/decoder (RFC 8011 subset): tags lang‑charset/naturalLanguage, uri, keyword, name, integer, boolean, no collections. Operations: Get‑Printer‑Attributes (probe: printer‑state, state‑reasons, document‑format‑supported, pwg-raster-document-type-supported) and Print‑Job (document-format=image/pwg-raster, compression=none, job-name, page-media, print-color-mode, sides=one-sided).
 HTTP/1.1 POST over lwIP raw TCP: Content-Length known in advance because page geometry is fixed → header+IPP attrs sent at first ink, raster rows written as they commit, TCP sent callback releases ring rows. No chunked encoding, no Expect/100‑continue; response status parsed (successful-ok, job-id), job errors logged.
-ipp://host[:port]/path parsed; DNS via lwIP dns_gethostbyname; default port 631. Plain ipp only (TLS out of scope; documented limitation for LAN use).
+ipp://host[:port]/path parsed; DNS via lwIP dns_gethostbyname; default port 631. Plain ipp, plus TLS 1.2 client (mbedTLS via lwIP altcp) for printers that answer 426: auto-detected, or forced with an ipps:// URI; no certificate verification (self-signed printers).
 Failure policy: connect fail → retry w/ backoff (30 s), page buffered in ring until window full then drop page (Apple II unblocks, error count + LED); mid‑job socket error → abort POST, drain remainder of that page, resume next page. pwgcolor auto: Get‑Printer‑Attributes result at boot decides gray1 vs srgb24 support warning.
 Idle flush: idle <sec> config (default 8 s without bytes and with inked, unterminated page) → commit page.
 F. Wi‑Fi (net + main)
@@ -101,7 +101,7 @@ Color mode, backpressure/robustness hardening, docs + Apple II‑side usage guid
 Assumptions (flag now if wrong)
 Target board = A2Pico2Lite W with a standard Raspberry Pi Pico 2 W module (CYW43 on GP23/24/25/29, AND‑gate/ENBL present) → stock pico2_w board file, Pico SDK ≥ 2.1.
 gs2print has no LICENSE file: we vendor its core with attribution and you accept responsibility for upstream permission (will note in README + you may want to ping the author).
-Plain ipp:// on the LAN (no IPPS/TLS), one IPP job per spool page, default Letter/240 dpi/mono/gray1, auto‑LF default matching the current SSC DIP (auto‑LF on).
+ipp:// on the LAN with automatic upgrade to IPPS/TLS when the printer demands it (426), one IPP job per spool page, default Letter/240 dpi/mono/gray1, auto‑LF default matching the current SSC DIP (auto‑LF on).
 The Apple II side uses any ImageWriter‑targeted software (GS Squared, print utilities, Applesoft PR#) — this project emulates the printer device, not Apple II‑side drivers.
 
 To do list:

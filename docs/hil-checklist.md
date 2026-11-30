@@ -49,14 +49,16 @@ country <XX>
 ```
 
 - [ ] Each answers `ok`
-- [ ] `net: joining "<YOURSSID>"` → `net: associated; dhcp` →
+- [ ] `net: joining "<YOURSSID>" (wpa2)` → `net: associated (wpa2); dhcp` →
       `net: up 192.168.x.x` within ~10 s
+      (a WPA3-only AP answers on the following `wpa3-sae` attempt)
 - [ ] `status` shows `net up` and an address; the address answers
       `ping` from a laptop on the same LAN
 
 Failures: `ssid not found` → 5 GHz/hidden/typo (confirm with `scan`);
-`auth failed` → wrong PSK; `AP rejected join` → WPA3-only/PMF router
-setting; `no ip` forever → DHCP
+`auth failed on wpa2` → wrong PSK (the card then tries `wpa3-sae`);
+`auth never acked` on all three suites → AP lockout or the AP is not
+answering at all; `no ip` forever → DHCP
 range exhausted / MAC filtering (`net static …` to bypass).
 
 ## 4. Printer reachability
@@ -66,11 +68,18 @@ ipp ipp://<addr>:631/ipp/print        (or your CUPS path)
 test
 ```
 
-- [ ] `test: <addr>:631 -> http 200 (… ms)` — no `[non-2xx]`
+- [ ] `test: <addr>:631 (ipp) -> http 200 (… ms)` — no `[non-2xx]`.
+      A TLS-only printer (Epson, newer HP/Brother/Canon) instead shows
+      `test: … plain ipp -> 426 (needs TLS); ipps -> http 200 (… ms);
+      printing will use ipps` — that is a pass; `status` then shows
+      `tls on`. (TLS is untested on host; this step is its first
+      real-hardware check.)
 - [ ] `sample` → `sample: queued 1 page(s) (sending)` and **paper
       comes out** with the self-test text
 
-`http 404` → wrong path; `connect … failed` → printer firewalled /
+`http 404` → wrong path; `ipps connect failed` → the TLS handshake
+failed (try `test` again, check RAM with a reboot, or the printer only
+offers TLS 1.0/1.1 which this build does not speak); `connect … failed` → printer firewalled /
 port closed; `truncated response` → proxy in the way.
 
 ## 5. Persistence

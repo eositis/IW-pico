@@ -34,3 +34,25 @@ add_executable(console_test
   ${CMAKE_SOURCE_DIR}/pico/console.c)
 target_link_libraries(console_test PRIVATE iwcore)
 add_test(NAME console COMMAND console_test)
+
+# IPP request builder: strict RFC 8010 wire form (regression guard for the
+# double-tagged attribute stream real printers reject with 0x0408).
+add_executable(ipp_test ipp_test.cpp)
+target_link_libraries(ipp_test PRIVATE iwcore)
+add_test(NAME ipp COMMAND ipp_test)
+
+# TLS plumbing around JobStream (scheme handling, tls flag, ipps printer-uri,
+# stale keep-alive replacement) over an in-memory fake transport.
+add_executable(jobstream_tls_test jobstream_tls_test.cpp)
+target_link_libraries(jobstream_tls_test PRIVATE iwcore)
+add_test(NAME jobstream_tls COMMAND jobstream_tls_test)
+
+# A lagging network must never drop ink (ring occupancy incl. rollback).
+add_executable(band_backpressure_test band_backpressure_test.cpp)
+target_link_libraries(band_backpressure_test PRIVATE iwcore)
+add_test(NAME band_backpressure COMMAND band_backpressure_test)
+
+# Idle-flush page close sends the head to the top of the next sheet.
+add_executable(newpage_test newpage_test.cpp)
+target_link_libraries(newpage_test PRIVATE iwcore)
+add_test(NAME newpage COMMAND newpage_test)

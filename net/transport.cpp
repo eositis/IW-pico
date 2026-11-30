@@ -12,6 +12,11 @@ bool validHostChar(char c) {
 
 }  // namespace
 
+extern "C" int iw_uri_is_tls(const char *uri) {
+    return uri && (std::strncmp(uri, "ipps://", 7) == 0 ||
+                   std::strncmp(uri, "https://", 8) == 0);
+}
+
 extern "C" iw_err iw_uri_split(const char *uri, char *host, size_t hostcap,
                                uint16_t *port, char *path, size_t pathcap) {
     if (!uri || !host || !port || !path || hostcap < 2 || pathcap < 2)
@@ -19,8 +24,12 @@ extern "C" iw_err iw_uri_split(const char *uri, char *host, size_t hostcap,
     const char *p = uri;
     if (std::strncmp(p, "ipp://", 6) == 0)
         p += 6;
+    else if (std::strncmp(p, "ipps://", 7) == 0)
+        p += 7;
     else if (std::strncmp(p, "http://", 7) == 0)
         p += 7;
+    else if (std::strncmp(p, "https://", 8) == 0)
+        p += 8;
 
     const char *slash = std::strchr(p, '/');
     const char *authEnd = slash ? slash : p + std::strlen(p);

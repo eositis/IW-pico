@@ -23,7 +23,7 @@ extern "C" {
 
 typedef struct {
     const char *printer_uri;   /* full ipp:// URI for the printer-uri attr */
-    const char *requesting_user; /* NULL -> "printer" */
+    const char *requesting_user; /* NULL -> "guest" */
     const char *job_name;      /* NULL -> "iw-pico" */
     uint16_t request_id;
 } iw_ipp_params;
@@ -51,6 +51,11 @@ typedef struct iw_http_resp {
     unsigned close : 1;        /* Connection: close seen */
     unsigned complete : 1;
     unsigned ok : 1;         /* status in 200..299 (valid once complete) */
+    uint16_t ippStatus;      /* IPP operation-status from the body once
+                              * complete; 0 = successful-ok or no body.
+                              * HTTP 200 + non-zero 0x04xx/0x05xx means
+                              * the printer rejected the job anyway. */
+    uint8_t bodySeen;        /* internal: counter over first body bytes */
     uint8_t state;           /* parser state, opaque */
     uint8_t aux;             /* per-state sub-progress */
     uint32_t left;           /* body/chunk bytes remaining */

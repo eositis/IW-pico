@@ -61,6 +61,13 @@ void ImageWriter::finish() {
     }
 }
 
+void ImageWriter::newPage() {
+    flushLine();
+    pendingCR_ = false;
+    y_ = 0;
+    x_ = left_;
+}
+
 void ImageWriter::sync() { flushLine(); }
 
 void ImageWriter::setAutoLineFeed(bool on) {

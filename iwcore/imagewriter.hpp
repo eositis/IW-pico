@@ -26,6 +26,14 @@ public:
     void write(const uint8_t *bytes, size_t len);
     // Drop a half-received command and strike any buffered line.
     void finish();
+    // The page was closed by the host rather than by a form feed (idle
+    // flush: nothing arrived for a while, so the sheet is considered
+    // done).  Send the head to the top of the next sheet *without*
+    // calling Paper::formFeed() -- the Paper side already closed the page.
+    // A real ImageWriter keeps its position across such a pause; one
+    // sheet per IPP job has no use for that, and would otherwise start the
+    // next print where the last one ended.
+    void newPage();
     void sync();
     // Power-on SW1-8. Closed adds a line feed after CR.
     void setAutoLineFeed(bool on);

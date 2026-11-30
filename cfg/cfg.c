@@ -122,7 +122,7 @@ static bool deserialize(const uint8_t *pl, uint16_t len, iw_cfg *c) {
     /* sanity: reject nonsense values rather than propagate them */
     if (c->page_size > 1 || c->color_mode > 1 || c->pwg_color > 2)
         return false;
-    if (c->dpi != 0 && (c->dpi < 72 || c->dpi > 1440 || 1440u % c->dpi))
+    if (c->dpi != 0 && (c->dpi < 72 || c->dpi > 1440))
         return false;
     return true;
 }
@@ -131,7 +131,9 @@ void iw_cfg_default(iw_cfg *c) {
     memset(c, 0, sizeof(*c));
     memcpy(c->country, "US", 3);
     c->page_size = 0;      /* Letter */
-    c->dpi = 240;
+    c->dpi = 300;  /* the only resolution the EPSON ET-4850 IPP endpoint
+                    * accepts for full-letter PWG raster (600 exceeds its
+                    * decode memory; 240/1440 are rejected outright) */
     c->color_mode = 0;     /* mono   */
     c->pwg_color = 0;      /* auto   */
     c->auto_lf = 1;

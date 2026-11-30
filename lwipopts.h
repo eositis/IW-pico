@@ -63,7 +63,10 @@
 #define TCP_MSS                     1460
 #define TCP_SND_BUF                 (8 * TCP_MSS)
 #define TCP_SND_QUEUELEN            (4 * TCP_SND_BUF / TCP_MSS)
-#define TCP_WND                     (4 * TCP_MSS)
+/* TLS note: mbedTLS credits the receive window back only once a whole
+ * record is decoded, so TCP_WND bounds the largest peer record we can take
+ * (printers keep handshake records under ~6 KB). */
+#define TCP_WND                     (6 * TCP_MSS)
 #define TCP_LISTEN_BACKLOG          0
 #define MEMP_NUM_TCP_PCB            3
 #define MEMP_NUM_TCP_PCB_LISTEN     1
@@ -73,6 +76,18 @@
 #define IP_FRAG                     0
 
 #define MEMP_NUM_DNS_TABLE_ENTRY    4
+
+/* altcp: every connection goes through the altcp layer so the same code
+ * serves plain IPP and IPPS (TLS-only printers answer plain IPP with
+ * 426 Upgrade Required).  The TLS client is mbedTLS via the SDK glue. */
+#define LWIP_ALTCP                  1
+#define LWIP_ALTCP_TLS              1
+#define LWIP_ALTCP_TLS_MBEDTLS      1
+#define MEMP_NUM_ALTCP_PCB          MEMP_NUM_TCP_PCB
+/* Printers ship self-signed certificates; there is no CA to check against.
+ * OPTIONAL = handshake proceeds when verification fails.  The link is
+ * encrypted but the printer's identity is NOT authenticated. */
+#define ALTCP_MBEDTLS_AUTHMODE      MBEDTLS_SSL_VERIFY_OPTIONAL
 
 /* No errno plumbing, no stats, no debug on the device. */
 #define LWIP_STATS                  0

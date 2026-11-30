@@ -13,7 +13,7 @@ struct MediaInfo {
 };
 
 const MediaInfo kMedia[BandPaper::PAGE_COUNT] = {
-    {2159, 2794, 612, 792, "na_letter_8.5x11"},
+    {2159, 2794, 612, 792, "na_letter_8.5x11in"},
     {2100, 2970, 595, 842, "iso_a4_210x297mm"},
 };
 
@@ -26,7 +26,7 @@ int divRound(int num, int den) { return (num + den / 2) / den; }
 }  // namespace
 
 bool BandPaper::validParams(const Params &p) {
-    if (p.dpi < 72 || p.dpi > 1440 || 1440 % p.dpi != 0) return false;
+    if (p.dpi < 72 || p.dpi > 1440) return false;
     if (p.size < PAGE_LETTER || p.size >= PAGE_COUNT) return false;
     if (p.rollback < 0 || p.ringSlots < p.rollback * 2 + 2) return false;
     return true;
@@ -41,8 +41,10 @@ int BandPaper::heightPx(const Params &p) {
 }
 
 int BandPaper::bytesPerLine(const Params &p) {
-    int bpp = p.color ? 3 : 1;  // raster bits per pixel
-    return (widthPx(p) * bpp + 7) / 8;
+    // Storage BPL: every plane (mono: plane 0 = black) is one packed
+    // 1bpp row, MSB-first.  The wire is wider — sgray_8 / srgb24 bytes
+    // per pixel — and JobStream expands plane bits to pixels on send.
+    return (widthPx(p) + 7) / 8;
 }
 
 size_t BandPaper::arenaBytes(const Params &p) {
@@ -82,6 +84,7 @@ void BandPaper::reset() {
     droppedPages_ = 0;
     droppedInk_ = 0;
     streamOpen_ = false;
+    openStream_ = false;
     streamCursor_ = 0;
     curPageEnd_ = 0;
     freedMark_ = 0;
@@ -106,14 +109,27 @@ void BandPaper::ink(int x, int y, int w, int h, unsigned planes) {
     }
     if (mask == 0) return;
 
-    // Edge mapping identical to Page::fill: integer divide by the scale,
-    // truncated, then clamped. Truncation toward zero matches the vendored
-    // Page so both sides agree even for negative coordinates.
-    int scale = 1440 / p_.dpi;
-    int x0 = (x + kOriginX) / scale;
-    int y0 = y / scale;
-    int x1 = (x + kOriginX + w) / scale;
-    int y1 = (y + h) / scale;
+    // Edge mapping identical to Page::fill when the dpi divides 1440:
+    // integer divide by the scale, truncated, then clamped. Truncation
+    // toward zero matches the vendored Page so both sides agree even for
+    // negative coordinates. For non-divisor resolutions (e.g. 300, the
+    // only one this network printer accepts) the ratio is fractional, so
+    // use a coverage mapping: a pixel is inked if any 1440 dot of the run
+    // lands in it. Left/top edges truncate; right/bottom edges extend to
+    // the pixel containing the last dot, preserving hairline strokes.
+    int x0, y0, x1, y1;
+    if (1440 % p_.dpi == 0) {
+        int scale = 1440 / p_.dpi;
+        x0 = (x + kOriginX) / scale;
+        y0 = y / scale;
+        x1 = (x + kOriginX + w) / scale;
+        y1 = (y + h) / scale;
+    } else {
+        x0 = (x + kOriginX) * p_.dpi / 1440;
+        y0 = y * p_.dpi / 1440;
+        x1 = ((x + kOriginX + w - 1) * p_.dpi) / 1440 + 1;
+        y1 = ((y + h - 1) * p_.dpi) / 1440 + 1;
+    }
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > widthPx_) x1 = widthPx_;
@@ -174,7 +190,11 @@ void BandPaper::ink(int x, int y, int w, int h, unsigned planes) {
 
 void BandPaper::closePage() {
     int32_t end = pageBase_ + heightPx_;
-    if (qCount_ < kQueueCap) {
+    if (openStream_) {
+        // The streamer already took this page while it was open; closing
+        // it just lets the rest (now final) flow out.
+        openStream_ = false;
+    } else if (qCount_ < kQueueCap) {
         qEnd_[qTail_] = end;
         qTail_ = (qTail_ + 1) % kQueueCap;
         qCount_++;
@@ -197,13 +217,25 @@ void BandPaper::finish() {
 }
 
 bool BandPaper::streamStart() {
-    if (streamOpen_ || qCount_ == 0) return false;
-    curPageEnd_ = qEnd_[qHead_];
-    qHead_ = (qHead_ + 1) % kQueueCap;
-    qCount_--;
-    streamCursor_ = curPageEnd_ - heightPx_;
-    streamOpen_ = true;
-    return true;
+    if (streamOpen_) return false;
+    if (qCount_ > 0) {
+        curPageEnd_ = qEnd_[qHead_];
+        qHead_ = (qHead_ + 1) % kQueueCap;
+        qCount_--;
+        streamCursor_ = curPageEnd_ - heightPx_;
+        streamOpen_ = true;
+        return true;
+    }
+    if (curDirty_ && !openStream_) {
+        // Open page with ink: stream it live.  Rows past the frontier are
+        // not ready, so nothing unfinished is ever handed off.
+        curPageEnd_ = pageBase_ + heightPx_;
+        streamCursor_ = pageBase_;
+        streamOpen_ = true;
+        openStream_ = true;
+        return true;
+    }
+    return false;
 }
 
 bool BandPaper::rowReady() const {

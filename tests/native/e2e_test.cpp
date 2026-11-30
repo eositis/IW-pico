@@ -23,7 +23,7 @@
 
 namespace {
 
-int g_dpi = 240;
+int g_dpi = 720;
 
 // Deterministic multi-page document: text banner + raw byte block (the
 // ESC K arm swallows the count as a color select, so the bytes land as
@@ -86,13 +86,18 @@ std::vector<uint8_t> makeDoc(int pages, bool color) {
 
 int main(int argc, char **argv) {
     const char *uri = "ipp://127.0.0.1:8631/";
+    const char *printerUri = nullptr;  // wire printer-uri override
     int pages = 3;
     bool tolerate = false, expectAllFail = false, color = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--uri") && i + 1 < argc)
             uri = argv[++i];
+        else if (!strcmp(argv[i], "--printer-uri") && i + 1 < argc)
+            printerUri = argv[++i];
         else if (!strcmp(argv[i], "--pages") && i + 1 < argc)
             pages = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dpi") && i + 1 < argc)
+            g_dpi = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tolerate-failures"))
             tolerate = true;
         else if (!strcmp(argv[i], "--expect-all-failures"))
@@ -119,9 +124,9 @@ int main(int argc, char **argv) {
     }
 
     // Sized for the worst-case color row (2*rowBytes ring budget,
-    // 5*rowBytes+32 scratch): letter @ 240 dpi srgb24 = 6117 B/row.
-    static uint8_t ring[32768];
-    static uint8_t scratch[64 * 1024];
+    // 4*rowBytes+16 scratch): letter @ 720 dpi srgb24 = 18360 B/row.
+    static uint8_t ring[40 * 1024];
+    static uint8_t scratch[80 * 1024];
     iw_transport t;
     iw_posix_transport_init(&t);
     JobStream js;
@@ -129,6 +134,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "e2e: jobstream begin failed (uri %s)\n", uri);
         return 1;
     }
+    if (printerUri)
+        js.setAttrUri(printerUri);
 
     pwg::PageGeom geom;
     geom.dpi = p.dpi;
@@ -137,7 +144,7 @@ int main(int argc, char **argv) {
     geom.widthPt = 612;
     geom.heightPt = 792;
     geom.color = color;
-    geom.mediaName = "na_letter_8.5x11";
+    geom.mediaName = "na_letter_8.5x11in";
 
     ImageWriter iw(&band);
     std::vector<uint8_t> doc = makeDoc(pages, color);
@@ -152,7 +159,7 @@ int main(int argc, char **argv) {
         // core-0 model: the SSC feed stalls while the band ring is nearly
         // full and the streamer has not caught up.  This is also what
         // bounds the queued-page depth on real hardware.
-        if (!band.backpressured(8)) {
+        if (!band.backpressured(BandPaper::burstRowsFor(g_dpi))) {
             if (off < doc.size()) {
                 size_t n = doc.size() - off < 600 ? doc.size() - off : 600;
                 iw.write(doc.data() + off, n);

@@ -26,15 +26,17 @@ struct Writer {
         return u16(static_cast<uint16_t>(v >> 16)) &&
                u16(static_cast<uint16_t>(v));
     }
-    // One IPP attribute: tag, name ("" for the group's first attribute),
-    // value tag and value length + bytes.
-    bool attr(uint8_t tag, const char *name, uint8_t vtag, const char *val) {
+    // One IPP attribute (RFC 8010 4.2): value-tag, name-length + name,
+    // value-length + value.  The one tag byte IS the value syntax
+    // (0x41 text, 0x42 name, 0x44 keyword, 0x45 uri, 0x47 charset,
+    // 0x48 naturalLanguage, 0x49 mimeMediaType).  Writing a second tag
+    // byte before the value length corrupts every attribute.
+    bool attr(uint8_t vtag, const char *name, const char *val) {
         size_t nlen = std::strlen(name);
         size_t vlen = std::strlen(val);
-        if (!u8(tag) || !u16(static_cast<uint16_t>(nlen))) return false;
+        if (!u8(vtag) || !u16(static_cast<uint16_t>(nlen))) return false;
         if (!str(name)) return false;
-        if (!u8(vtag) || !u16(static_cast<uint16_t>(vlen))) return false;
-        return str(val);
+        return u16(static_cast<uint16_t>(vlen)) && str(val);
     }
 };
 
@@ -50,7 +52,11 @@ extern "C" size_t iw_ipp_build_request(char *buf, size_t cap, const char *path,
     if (!w.str(path)) return 0;
     if (!w.str(" HTTP/1.1\r\nHost: ")) return 0;
     if (!w.str(host)) return 0;
-    if (port != 631) {
+    // Always carry ":port" — even the default 631.  The EPSON matches
+    // the endpoint by full authority and answers 0x0408 to a portless
+    // Host on 631 (negative-control probe, printer-uri likewise needs
+    // the port).
+    {
         char ps[8] = {':', 0};
         int n = 1;
         char tmp[6];
@@ -74,16 +80,22 @@ extern "C" size_t iw_ipp_build_request(char *buf, size_t cap, const char *path,
     if (!w.u16(0x0002)) return 0;               // operation-id: Print-Job
     if (!w.u32(p->request_id)) return 0;
     if (!w.u8(0x01)) return 0;                  // operation-attributes tag
-    if (!w.attr(0x47, "", 0x47, "utf-8")) return 0;          // charset
-    if (!w.attr(0x48, "language", 0x48, "en-us")) return 0;  // language
-    if (!w.attr(0x45, "printer-uri", 0x45, p->printer_uri)) return 0;
-    if (!w.attr(0x42, "requesting-user-name", 0x42,
-                p->requesting_user ? p->requesting_user : "printer"))
+    // attributes-charset and attributes-natural-language (RFC 8011 4.1.4)
+    // are REQUIRED, must come first, and their names must be spelled out
+    // in full (an empty name means "1setOf continuation").  There is no
+    // "attributes-language": a server that checks for the real name
+    // answers client-error-bad-request (0x0400).
+    if (!w.attr(0x47, "attributes-charset", "utf-8")) return 0;
+    if (!w.attr(0x48, "attributes-natural-language", "en")) return 0;
+    if (!w.attr(0x45, "printer-uri", p->printer_uri)) return 0;
+    if (!w.attr(0x42, "requesting-user-name",
+                p->requesting_user ? p->requesting_user : "guest"))
         return 0;
-    if (!w.attr(0x42, "job-name", 0x42, p->job_name ? p->job_name : "iw-pico"))
+    if (!w.attr(0x42, "job-name", p->job_name ? p->job_name : "iw-pico"))
         return 0;
-    if (!w.attr(0x44, "document-format", 0x49, "image/pwg-raster")) return 0;
-    if (!w.attr(0x44, "compression", 0x44, "none")) return 0;
+    if (!w.attr(0x49, "document-format", "image/pwg-raster")) return 0;
+    // No compression attribute: the EPSON's parser rejects requests that
+    // carry one; PWG raster is self-encoded and "none" is the default.
     if (!w.u8(0x03)) return 0;                  // end-of-attributes
     return static_cast<size_t>(w.p - buf);
 }
@@ -100,6 +112,7 @@ enum {
     RS_BODY,           // identity body
     RS_CHUNK_LEN,      // chunk-size line
     RS_CHUNK_DATA,     // chunk payload (discarded)
+    RS_CHUNK_END,      // CRLF that trails every chunk payload
     RS_TRAILER,        // trailer lines after last chunk
     RS_DONE
 };
@@ -121,6 +134,16 @@ extern "C" iw_err iw_http_resp_byte(iw_http_resp *r, uint8_t b0) {
         if (r->state == RS_DONE) return IW_OK;
     }
     char b = static_cast<char>((b0 >= 'A' && b0 <= 'Z') ? b0 + 32 : b0);
+
+    // Capture the IPP operation-status-code (body bytes 2..3): CUPS and
+    // the EPSON both reply HTTP 200 for jobs the IPP layer rejected, so
+    // the HTTP status alone can hide a 0x04xx failure.
+    if ((r->state == RS_BODY || r->state == RS_CHUNK_DATA) && r->left > 0 &&
+        r->bodySeen < 4) {
+        if (r->bodySeen == 2) r->ippStatus = static_cast<uint16_t>(b0 << 8);
+        if (r->bodySeen == 3) r->ippStatus |= b0;
+        r->bodySeen++;
+    }
 
     switch (r->state) {
         case RS_STATUS: {
@@ -285,12 +308,26 @@ extern "C" iw_err iw_http_resp_byte(iw_http_resp *r, uint8_t b0) {
         }
         case RS_CHUNK_DATA: {
             if (r->left > 0) {
-                r->left--;
+                if (--r->left == 0) {
+                    // Payload done; the CRLF and the next size line (or
+                    // the final 0-chunk) follow.
+                    r->state = RS_CHUNK_END;
+                }
                 return IW_OK;
             }
-            return IW_EPROTO;  // parser should have moved on
+            return IW_EPROTO;  // unreachable: we leave at left == 0
+        }
+        case RS_CHUNK_END: {
+            if (b == '\r') return IW_OK;
+            if (b == '\n') {
+                r->state = RS_CHUNK_LEN;
+                r->value = 0;
+                return IW_OK;
+            }
+            return IW_EPROTO;  // malformed: payload must end with CRLF
         }
         case RS_TRAILER: {
+            if (b == '\r') return IW_OK;  // CR is not line content
             if (b == '\n') {
                 if (r->lineLen == 0) {
                     r->complete = 1;

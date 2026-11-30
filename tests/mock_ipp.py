@@ -97,8 +97,9 @@ def decode_document(body, stats):
             raise Violation("MediaClass != PwgRaster")
         if h[OFF_PAGE_NAME:OFF_PAGE_NAME + 3].rstrip(b"\0") not in (b"na_", b"iso"):
             raise Violation(f"unexpected PageSizeName {h[OFF_PAGE_NAME:OFF_PAGE_NAME+24]!r}")
-        if be32(h, OFF_COMPRESSION) != 1:
-            raise Violation("cupsCompression != 1 (PackBits)")
+        if be32(h, OFF_COMPRESSION) != 0:
+            raise Violation("cupsCompression != 0 (rows carry PackBits; the "
+                            "PWG wire container stays uncompressed)")
         if be32(h, OFF_COLOR_ORDER) != 0:
             raise Violation("ColorOrder != chunked")
         if be32(h, OFF_DUPLEX) != 0 or be32(h, OFF_NUM_COPIES) != 1:
@@ -111,8 +112,12 @@ def decode_document(body, stats):
         if res == 0 or be32(h, OFF_YRES) != res:
             raise Violation("HWResolution")
         if bpp == 1:
-            if bpc != 1 or space != 3 or be32(h, OFF_CUPS_NUM_COLORS) != 1:
-                raise Violation("black_1 fields")
+            raise Violation("black_1 stream — EPSON inkjets advertise "
+                            "pwg-raster-document-type-supported = "
+                            "{sgray_8, srgb_8} only")
+        elif bpp == 8:
+            if bpc != 8 or space != 18 or be32(h, OFF_CUPS_NUM_COLORS) != 1:
+                raise Violation("sgray_8 fields (bpc/space/NumColors)")
         elif bpp == 24:
             if bpc != 8 or space != 19:
                 raise Violation("srgb24 fields")
@@ -129,8 +134,8 @@ def decode_document(body, stats):
             for _ in range(repeats):
                 if row >= hpx:
                     raise Violation("row repeat overran page height")
-                if bpp == 1:
-                    stats["black_px"] += sum(bin(x).count("1") for x in line)
+                if bpp == 8:  # sgray_8: 0x00 = ink, 0xFF = paper
+                    stats["black_px"] += sum(1 for x in line if x == 0x00)
                 else:
                     pxv = [line[i:i + 3] for i in range(0, row_len, 3)]
                     stats["nonwhite_px"] += sum(1 for p in pxv if p != b"\xff\xff\xff")
@@ -183,27 +188,28 @@ def parse_ipp(body):
             pos2 = pos + 3 + nl
 
             def read_value(p):
-                if p + 3 > len(body):
+                # RFC 8010 4.2: after the name comes value-length + value
+                # ONLY -- a tag byte here means a double-tagged (broken)
+                # request; the huge bogus length truncates and is rejected.
+                if p + 2 > len(body):
                     raise Violation("attr value truncated")
-                vt = body[p]
-                vl = struct.unpack_from(">H", body, p + 1)[0]
-                v = body[p + 3:p + 3 + vl]
+                vl = struct.unpack_from(">H", body, p)[0]
+                v = body[p + 2:p + 2 + vl]
                 if len(v) != vl:
                     raise Violation("value truncated")
-                return v, p + 3 + vl
+                return v, p + 2 + vl
 
             vals = []
             v, pos2 = read_value(pos2)
             vals.append(v)
             while pos2 < len(body):
-                # continuation value = attribute-tag byte + name-length 0
-                nt = body[pos2]
-                if nt in TAG_BEGIN or nt < 0x10:
+                # 1setOf continuation = same syntax tag + name-length 0
+                if body[pos2] != t:
                     break
                 nl2 = struct.unpack_from(">H", body, pos2 + 1)[0]
                 if nl2 != 0:
                     break
-                v, pos2 = read_value(pos2)
+                v, pos2 = read_value(pos2 + 3)
                 vals.append(v)
             groups[cur].append((t, name.decode("latin1"), vals))
             pos = pos2
@@ -213,8 +219,15 @@ def parse_ipp(body):
 
 
 def build_reply(op, reqid, job_id=1):
-    body = struct.pack(">BHH", 1, 1, op)  # version 1.1, success, reqid
-    body += struct.pack(">B", 0x03)       # end-of-attributes only
+    # RFC 8010 3.1.1 response: version-number (2 x u8), status-code (u16),
+    # request-id (u32).  0x0000 = successful-ok.
+    body = struct.pack(">BBHI", 1, 1, 0x0000, reqid)
+    body += struct.pack(">B", 0x01)       # operation-attributes-tag
+    for tag, name, val in ((0x47, b"attributes-charset", b"utf-8"),
+                           (0x48, b"attributes-natural-language", b"en")):
+        body += struct.pack(">BH", tag, len(name)) + name
+        body += struct.pack(">H", len(val)) + val
+    body += struct.pack(">B", 0x03)       # end-of-attributes
     return body
 
 
@@ -256,6 +269,19 @@ class Handler:
             return
         ver, op, reqid, groups, doc = parse_ipp(body)
         attrs = dict((n, v) for (_, n, v) in groups.get(0x01, []))
+        # RFC 8011 4.1.7: charset/language are mandatory on every request;
+        # Print-Job additionally requires printer-uri + requesting-user-name.
+        for req in ("attributes-charset", "attributes-natural-language"):
+            if req not in attrs:
+                raise Violation(f"missing operation attribute {req}")
+        if attrs["attributes-charset"][0] != b"utf-8":
+            raise Violation("attributes-charset != utf-8")
+        if op in (0x0002, 0x0004, 0x000B):
+            for req in ("printer-uri",):
+                if req not in attrs:
+                    raise Violation(f"missing operation attribute {req}")
+        if op == 0x0002 and "requesting-user-name" not in attrs:
+            raise Violation("missing operation attribute requesting-user-name")
         opname = {0x0002: "Print-Job", 0x0004: "Validate-Job",
                   0x000B: "Get-Printer-Attributes"}.get(op, f"0x{op:04x}")
         with self.lock:

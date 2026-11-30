@@ -22,8 +22,8 @@ struct PageGeom {
     int heightPx;           // bitmap height in pixels
     int widthPt;            // page size, PostScript points (612 for letter)
     int heightPt;           // (792 for letter)
-    bool color;             // true = srgb24, false = black_1
-    const char *mediaName;  // PWG media id, e.g. "na_letter_8.5x11"
+    bool color;             // true = srgb24, false = sgray_8
+    const char *mediaName;  // PWG media id, e.g. "na_letter_8.5x11in"
 };
 
 // Stream sync word 0x52615332 ("RaS2"), written once at stream open.

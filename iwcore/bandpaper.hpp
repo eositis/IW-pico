@@ -29,7 +29,10 @@ public:
     enum PageSize { PAGE_LETTER = 0, PAGE_A4 = 1, PAGE_COUNT = 2 };
 
     struct Params {
-        int dpi = 240;        // must divide 1440
+        int dpi = 300;        // 72..1440; the EPSON IPP endpoint only
+                              // accepts 300 for full-letter PWG raster.
+                              // Divisor values (720, 120, ...) keep exact
+                              // Page::fill parity; others map by coverage.
         PageSize size = PAGE_LETTER;
         bool color = false;   // keep all 4 planes for srgb24 compositing
         int ringSlots = 768;  // row slots in the ring
@@ -65,8 +68,19 @@ public:
         const uint8_t *data;  // plane 0 of the row, blank => nullptr
         bool blank;
     };
-    // Pop the next closed page and start streaming it. False if none.
+    // Start streaming the next page: a closed page from the queue if there
+    // is one, otherwise the *open* page as soon as it has any ink.  Rows
+    // then flow while the Apple II is still printing (only rows past the
+    // commit frontier wait), so the ring only has to hold the rollback
+    // window, not a whole page -- a letter page is 3300 rows at 300 dpi
+    // against a 512-slot ring.  Closing an open page that is already being
+    // streamed does not queue it again.  False if nothing is streamable.
     bool streamStart();
+    // streamStart() would succeed now (closed page queued, or open page
+    // with ink not yet claimed by the streamer).
+    bool streamable() const {
+        return !streamOpen_ && (qCount_ > 0 || (curDirty_ && !openStream_));
+    }
     bool streamActive() const { return streamOpen_; }
     // More rows of the active page can be handed off right now.
     bool rowReady() const;
@@ -94,11 +108,33 @@ public:
     }
 
     // --- backpressure for the byte pump ---
+    // Committed rows whose slots the streamer has not freed yet.
     int liveRows() const { return frontier_ - freedMark_; }
+    // Slots a slot-for-row mapping must keep distinct right now: every row
+    // from the oldest unfreed one up to the deepest painted row.  That is
+    // liveRows() *plus* the rollback window (rows past the frontier are
+    // painted but not yet streamable), so it is what must fit in the ring.
+    int occupiedRows() const {
+        int32_t top = maxRow_ > frontier_ ? maxRow_ : frontier_;
+        return static_cast<int>(top - freedMark_);
+    }
+    // Worst-case rows a single input byte can add to occupiedRows(): the CR
+    // that prints a line inks its glyph rows below whatever line feeds
+    // (auto-LF plus an explicit LF = two 1/6") moved the head since the
+    // last print.  About half an inch of rows plus a little slack.
+    static int burstRowsFor(int dpi) { return dpi / 2 + 16; }
     // Stop pulling bytes from the SSC FIFO while true. burstRows is the
-    // worst-case rows one already-buffered FIFO chunk can ink.
+    // worst-case rows one already-buffered byte can ink (burstRowsFor).
+    // Judged on occupiedRows(), not liveRows(): ink that lands on a slot
+    // still holding an older row is dropped (visible as half-height text).
+    // The limit never falls below rollback+8: the streamer can always free
+    // down to the rollback window, so feeding cannot stall for good when a
+    // small ring (high dpi / color) cannot honor the whole burst.
     bool backpressured(int burstRows) const {
-        return liveRows() > p_.ringSlots - burstRows;
+        int limit = p_.ringSlots - burstRows;
+        int floor = p_.rollback + 8;
+        if (limit < floor) limit = floor;
+        return occupiedRows() > limit;
     }
 
     const Params &params() const { return p_; }
@@ -143,6 +179,9 @@ private:
     uint32_t droppedInk_ = 0;
 
     bool streamOpen_ = false;
+    // The open (not yet closed) page has been claimed by the streamer;
+    // closePage() must not queue it a second time.
+    bool openStream_ = false;
     int32_t streamCursor_ = 0;  // absolute row to hand off next
     int32_t curPageEnd_ = 0;
     int32_t freedMark_ = 0;     // rows < freedMark_ had their slots released

@@ -100,12 +100,16 @@ bool decodeStream(const std::vector<uint8_t> &stream,
             return false;
         }
         pg.heightPx = static_cast<int>(hPx);
-        pg.bpl = static_cast<int>(bplU);
         uint32_t bitsPerPixel = be32(h + 388);
-        if (bitsPerPixel != 1) {
-            *err = "expected black_1 stream in this harness";
+        if (bitsPerPixel != 8) {
+            *err = "expected sgray_8 stream in this harness";
             return false;
         }
+        // The wire is widthPx gray bytes per row (0x00 ink, 0xFF paper);
+        // repack to the golden Page's 1bpp plane (bit set = ink) so the
+        // comparison below stays byte-exact.
+        const int wireBpl = static_cast<int>(bplU);
+        pg.bpl = (wireBpl + 7) / 8;
         pg.bits.assign(static_cast<size_t>(pg.heightPx) * pg.bpl, 0x00);
         // Rows: each entry is a repeat prefix then one PackBits row.
         int row = 0;
@@ -116,9 +120,9 @@ bool decodeStream(const std::vector<uint8_t> &stream,
             }
             int repeats = stream[pos++] + 1;
             // Decode one PackBits row into a scratch, then replicate.
-            std::vector<uint8_t> line(static_cast<size_t>(pg.bpl), 0);
+            std::vector<uint8_t> line(static_cast<size_t>(wireBpl), 0xFF);
             int px = 0;
-            while (px < pg.bpl) {
+            while (px < wireBpl) {
                 if (pos >= stream.size()) {
                     *err = "row ended early";
                     return false;
@@ -131,7 +135,7 @@ bool decodeStream(const std::vector<uint8_t> &stream,
                     }
                     uint8_t v = stream[pos++];
                     int n = tok + 1;  // token 0 -> single pixel
-                    for (int i = 0; i < n && px < pg.bpl; i++)
+                    for (int i = 0; i < n && px < wireBpl; i++)
                         line[px++] = v;
                 } else if (tok > 0x80) {
                     int n = 257 - tok;
@@ -139,18 +143,22 @@ bool decodeStream(const std::vector<uint8_t> &stream,
                         *err = "short literal run";
                         return false;
                     }
-                    for (int i = 0; i < n && px < pg.bpl; i++)
+                    for (int i = 0; i < n && px < wireBpl; i++)
                         line[px++] = stream[pos++];
                 } else {
-                    // 0x80 clear-to-EOL: white for black_1? CUPS clears K
-                    // planes to 0x00 (no ink); our writer never emits it.
+                    // 0x80 clear-to-EOL: our writer never emits it (paper
+                    // is written explicitly as 0xFF per pixel instead).
                     *err = "unexpected clear-to-EOL token";
                     return false;
                 }
             }
+            std::vector<uint8_t> packed(static_cast<size_t>(pg.bpl), 0x00);
+            for (int x = 0; x < wireBpl; x++)
+                if (line[x] == 0x00)
+                    packed[x >> 3] |= static_cast<uint8_t>(0x80 >> (x & 7));
             for (int r = 0; r < repeats && row < pg.heightPx; r++, row++)
                 std::memcpy(pg.bits.data() + static_cast<size_t>(row) * pg.bpl,
-                            line.data(), static_cast<size_t>(pg.bpl));
+                            packed.data(), static_cast<size_t>(pg.bpl));
         }
         out->push_back(std::move(pg));
     }
@@ -197,9 +205,18 @@ void runCase(const std::string &name, const std::vector<uint8_t> &bytes,
     // the firmware main loop, so the ring never exceeds its capacity.
     Sink sink;
     pwg::RowEncoder enc;
-    int bpl = band.bytesPerLine();
-    std::vector<uint8_t> scratch(pwg::RowEncoder::scratchBytes(bpl));
-    std::vector<uint8_t> blank(static_cast<size_t>(bpl), 0x00);
+    const int bpl = band.bytesPerLine();  // packed 1bpp storage stride
+    const int wireBpl = band.widthPx();   // sgray_8: one byte per pixel
+    std::vector<uint8_t> scratch(pwg::RowEncoder::scratchBytes(wireBpl));
+    std::vector<uint8_t> blank(static_cast<size_t>(wireBpl), 0xFF);
+    std::vector<uint8_t> grayRow(static_cast<size_t>(wireBpl), 0xFF);
+    // Same bit->pixel expansion the firmware JobStream applies pre-encode.
+    auto expandGrayRow = [&](const uint8_t *packedRow) {
+        int x = 0;
+        for (int i = 0; i < bpl && x < wireBpl; i++)
+            for (int k = 7; k >= 0 && x < wireBpl; k--, x++)
+                grayRow[x] = (packedRow[i] >> k) & 1u ? 0x00 : 0xFF;
+    };
     uint8_t sync[4];
     pwg::putSync(sync);
     sink.bytes.insert(sink.bytes.end(), sync, sync + 4);
@@ -216,11 +233,11 @@ void runCase(const std::string &name, const std::vector<uint8_t> &bytes,
         geom.widthPt = 612;
         geom.heightPt = 792;
         geom.color = false;
-        geom.mediaName = "na_letter_8.5x11";
+        geom.mediaName = "na_letter_8.5x11in";
         uint8_t header[pwg::kHeaderLen];
         pwg::buildPageHeader(header, geom);
         sink.bytes.insert(sink.bytes.end(), header, header + pwg::kHeaderLen);
-        enc.begin(&sink, bpl, 1, scratch.data());
+        enc.begin(&sink, wireBpl, 1, scratch.data());
         encActive = true;
         rowsOnPage = 0;
     };
@@ -235,7 +252,13 @@ void runCase(const std::string &name, const std::vector<uint8_t> &bytes,
             while (band.rowReady()) {
                 BandPaper::Row r;
                 if (!band.nextRow(&r)) return;
-                const uint8_t *data = r.blank ? blank.data() : r.data;
+                const uint8_t *data;
+                if (r.blank) {
+                    data = blank.data();
+                } else {
+                    expandGrayRow(r.data);
+                    data = grayRow.data();
+                }
                 if (!enc.row(data)) {
                     fail(name, "encoder write failed");
                     stalled = true;

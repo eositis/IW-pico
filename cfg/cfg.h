@@ -54,9 +54,9 @@ typedef struct iw_cfg {
     uint32_t netmask;
     char ipp_uri[128];    /* ipp://host[:port][/path]                   */
     uint8_t page_size;    /* 0 = Letter, 1 = A4                         */
-    uint16_t dpi;         /* 72..1440, must divide 1440                 */
+    uint16_t dpi;         /* 72..1440; default 300 (EPSON-proven)     */
     uint8_t color_mode;   /* 0 = mono, 1 = color                        */
-    uint8_t pwg_color;    /* 0 = auto, 1 = gray1, 2 = srgb24            */
+    uint8_t pwg_color;    /* 0 = auto, 1 = sgray8, 2 = srgb24           */
     uint8_t auto_lf;      /* auto line feed after CR (DIP SW1-7)        */
     uint16_t idle_flush_s;/* flush a partial page after N idle seconds  */
     uint16_t rollback_rows; /* 0 = auto                                 */

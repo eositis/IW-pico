@@ -75,7 +75,7 @@ fi
 scenario "half-dead: mock exits after 2 pages of 5"
 P2=$((PORT+1))
 if start_mock $P2 2; then
-    if "$BIN" --uri "ipp://127.0.0.1:$P2/" --pages 5 --tolerate-failures; then
+    if "$BIN" --uri "ipp://127.0.0.1:$P2/" --pages 5 --tolerate-failures --dpi 240; then
         wait_mock 0 && check_report 2 10000 || fails=$((fails+1))
     else
         echo "  e2e_test failed (expected graceful degradation)"
@@ -98,7 +98,7 @@ fi
 scenario "soak: 100 pages"
 P4=$((PORT+3))
 if start_mock $P4 100; then
-    if "$BIN" --uri "ipp://127.0.0.1:$P4/" --pages 100; then
+    if "$BIN" --uri "ipp://127.0.0.1:$P4/" --pages 100 --dpi 240; then
         wait_mock 0 && check_report 100 10000 || fails=$((fails+1))
     else
         echo "  e2e_test failed"; kill $MOCK_PID 2>/dev/null; wait $MOCK_PID 2>/dev/null

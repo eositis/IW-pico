@@ -83,7 +83,7 @@ int main() {
     iw_cfg d;
     iw_cfg_default(&d);
     CHECK(sameCfg(c, d));
-    CHECK(c.dpi == 240 && !strcmp(c.country, "US"));
+    CHECK(c.dpi == 300 && !strcmp(c.country, "US"));
 
     // 2. full round trip
     iw_cfg w;
@@ -152,16 +152,16 @@ int main() {
 
     // 7. bad values serialize back as invalid and are rejected on load
     iw_cfg bad = d;
-    bad.dpi = 100;  // does not divide 1440
+    bad.dpi = 1441;  // out of range
     // save() verifies the read-back; the sanity check in deserialize must
     // make verification fail rather than store a broken setting
     CHECK(!iw_cfg_save(&f, &bad));
     iw_cfg_factory(&f);
-    bad.dpi = 720;  // valid divisor
+    bad.dpi = 300;  // valid (and what the EPSON actually accepts)
     CHECK(iw_cfg_save(&f, &bad));
     iw_cfg r7;
     CHECK(iw_cfg_load(&f, &r7));
-    CHECK(r7.dpi == 720);
+    CHECK(r7.dpi == 300);
 
     printf(failures ? "cfg_test: %d FAILURES\n" : "cfg_test: OK (%d)\n",
            failures);

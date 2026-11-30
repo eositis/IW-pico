@@ -110,7 +110,7 @@ int main() {
 
     // 1. defaults are reported by status
     h.exec("status");
-    CHECK(h.said("dpi 240"));
+    CHECK(h.said("dpi 300"));
     CHECK(h.said("ssid (unset)"));
     CHECK(h.said("net dhcp"));
     CHECK(h.said("up 42s"));  // status_extra appended
@@ -169,10 +169,11 @@ int main() {
     h.exec("ipp");
     CHECK(h.said("ipp://192.168.1.50"));
 
-    // 8. dpi: must divide 1440; good value persists and wants full re-init
+    // 8. dpi: 72..1440, divisibility no longer required (300 is what the
+    // EPSON accepts); good value persists and wants full re-init
     h.clearFlags();
-    CHECK(!h.exec("dpi 300"));
-    CHECK(h.said("invalid") && h.cfg.dpi == 240);
+    CHECK(!h.exec("dpi 1441"));
+    CHECK(h.said("invalid") && h.cfg.dpi == 300);
     CHECK(h.fullFlags.empty());
     CHECK(h.exec("dpi 360"));
     CHECK(h.cfg.dpi == 360);

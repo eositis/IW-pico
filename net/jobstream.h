@@ -41,6 +41,19 @@ class JobStream {
     bool begin(iw_transport *t, const char *ippUri, uint8_t *ring,
                size_t ringCap, uint8_t *scratch, size_t scratchCap);
 
+    // Override only the printer-uri attribute on the wire (dial target
+    // stays as configured).  Used when a relay/bridge must present the
+    // printer's true identity — the EPSON rejects a mismatched URI.
+    void setAttrUri(const char *uri);
+
+    // Switch the connection between plain IPP and IPPS (TLS).  Drops any
+    // open connection and rewrites the printer-uri attribute to the
+    // matching scheme (ipp:// <-> ipps://, same host:port/path), which is
+    // what a printer expects to see on a TLS connection.  begin() derives
+    // the initial mode from the configured URI's scheme.
+    void setTls(bool on);
+    bool tls() const { return tls_; }
+
     // Drive one queued page to completion. Returns immediately when no
     // page is queued (R_IDLE). Call repeatedly; bytesOut (optional)
     // accumulates bytes handed to the transport.
@@ -48,9 +61,13 @@ class JobStream {
                 size_t *bytesOut = nullptr);
 
     bool connected() const { return connected_; }
+    // Close the connection (e.g. to free a TLS session's RAM).  Only call
+    // between pages: an in-flight page would be dropped.
+    void release() { disconnect(); }
     uint32_t pagesSent() const { return pagesSent_; }
     uint32_t pagesFailed() const { return pagesFailed_; }
     uint16_t lastStatus() const { return resp_.status; }
+    uint16_t lastIppStatus() const { return resp_.ippStatus; }
     // Bytes still buffered for the socket (diagnostics/backpressure).
     size_t ringPending() const { return len_; }
 
@@ -82,6 +99,7 @@ class JobStream {
     char path_[96];
     char uri_[192];
     uint16_t port_ = 631;
+    bool tls_ = false;
     const char *user_ = nullptr;
     const char *job_ = nullptr;
     uint32_t reqId_ = 1;

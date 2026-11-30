@@ -21,6 +21,12 @@ void putStr(uint8_t *dst, size_t cap, const char *s) {
     std::memcpy(dst, s, n);  // rest already zero
 }
 
+void putFloat(uint8_t *out, float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof u);  // IEEE-754 bits, stored big-endian
+    put32(out, u);
+}
+
 // Field offsets in cups_page_header2_t / PWG 5102.4 Table 1.
 enum : int {
     kMediaClass = 0,        // char[64]
@@ -28,6 +34,10 @@ enum : int {
     kDuplex = 272,
     kXResolution = 276,
     kYResolution = 280,
+    kImagingBBoxLeft = 284,   // unsigned ImagingBoundingBox[0..3], points
+    kImagingBBoxBottom = 288,
+    kImagingBBoxRight = 292,
+    kImagingBBoxTop = 296,
     kNumCopies = 340,
     kOrientation = 344,
     kPageWidth = 352,
@@ -42,6 +52,12 @@ enum : int {
     kColorSpace = 400,
     kCompression = 404,
     kNumColors = 420,
+    kCupsPageSizeW = 428,    // float cupsPageSize[0..1], points
+    kCupsPageSizeH = 432,
+    kCupsBBoxLeft = 436,     // float cupsImagingBBox[0..3], points
+    kCupsBBoxBottom = 440,
+    kCupsBBoxRight = 444,
+    kCupsBBoxTop = 448,
     kTotalPageCount = 452,   // cupsInteger[0]
     kCrossFeedTransform = 456,  // cupsInteger[1]
     kFeedTransform = 460,    // cupsInteger[2]
@@ -63,12 +79,23 @@ int buildPageHeader(uint8_t out[kHeaderLen], const PageGeom &g) {
     putStr(out + kMediaClass, 64, "PwgRaster");
     putStr(out + kPageSizeName, 64, g.mediaName);
 
-    const uint32_t bpp = g.color ? 24 : 1;
+    // Mono ships as sgray_8 (8-bit luminance), not black_1: PWG inkjet
+    // endpoints advertise pwg-raster-document-type-supported =
+    // {sgray_8, srgb_8} only (probed on the EPSON ET-4850); a 1bpp
+    // stream invites client-error-not-possible.
+    const uint32_t bpp = g.color ? 24u : 8u;
 
     put32(out + kCutMedia, 0);                 // None
     put32(out + kDuplex, 0);                   // None
     put32(out + kXResolution, static_cast<uint32_t>(g.dpi));
     put32(out + kYResolution, static_cast<uint32_t>(g.dpi));
+    // ImagingBoundingBox in PostScript points (left, bottom, right, top):
+    // the proven-printed stream carried the full page box here rather
+    // than zeros; mirror it exactly for the printer's preflight.
+    put32(out + kImagingBBoxLeft, 0);
+    put32(out + kImagingBBoxBottom, 0);
+    put32(out + kImagingBBoxRight, static_cast<uint32_t>(g.widthPt));
+    put32(out + kImagingBBoxTop, static_cast<uint32_t>(g.heightPt));
     put32(out + kNumCopies, 1);
     put32(out + kOrientation, 0);              // default portrait
     put32(out + kPageWidth, static_cast<uint32_t>(g.widthPt));
@@ -76,14 +103,22 @@ int buildPageHeader(uint8_t out[kHeaderLen], const PageGeom &g) {
     put32(out + kTumble, 0);
     put32(out + kImageWidth, static_cast<uint32_t>(g.widthPx));
     put32(out + kImageLength, static_cast<uint32_t>(g.heightPx));
-    put32(out + kBitsPerColor, g.color ? 8u : 1u);
+    put32(out + kBitsPerColor, 8u);  // both formats are 8 bits/component
     put32(out + kBitsPerPixel, bpp);
     put32(out + kBytesPerLine,
           static_cast<uint32_t>((g.widthPx * static_cast<int>(bpp) + 7) / 8));
     put32(out + kColorOrder, 0);               // chunked
-    put32(out + kColorSpace, g.color ? 19u : 3u);  // SRGB : Black
-    put32(out + kCompression, 1);  // modified PackBits + row-repeat
+    put32(out + kColorSpace, g.color ? 19u : 18u);  // SRGB : SW (sgray)
+    put32(out + kCompression, 0);  // CUPS sends PWG jobs uncompressed on
+                                   // the wire; rows still carry PackBits
+                                   // runs and row-repeat prefixes
     put32(out + kNumColors, g.color ? 3u : 1u);
+    putFloat(out + kCupsPageSizeW, static_cast<float>(g.widthPt));
+    putFloat(out + kCupsPageSizeH, static_cast<float>(g.heightPt));
+    putFloat(out + kCupsBBoxLeft, 0.f);
+    putFloat(out + kCupsBBoxBottom, 0.f);
+    putFloat(out + kCupsBBoxRight, static_cast<float>(g.widthPt));
+    putFloat(out + kCupsBBoxTop, static_cast<float>(g.heightPt));
 
     // One page per IPP job; identity transforms; full-frame image box;
     // AlternatePrimary = None. Mirrors _cupsRasterWriteHeader2().

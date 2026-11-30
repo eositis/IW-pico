@@ -1,5 +1,6 @@
 #include "net/jobstream.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -16,6 +17,17 @@ size_t putHexChunk(uint8_t *out, size_t n) {
     out[w++] = '\r';
     out[w++] = '\n';
     return w;
+}
+
+// Expand one packed 1bpp row (MSB-first, bit set = ink) to sgray_8:
+// ink 0x00, paper 0xFF.  The wire format is sgray_8 because the EPSON
+// gate rejects black_1 (supported list is sgray_8/srgb_8 only).
+void expandGrayRow(const uint8_t *packed, int bpl, int widthPx,
+                   uint8_t *out) {
+    int x = 0;
+    for (int i = 0; i < bpl && x < widthPx; i++)
+        for (int k = 7; k >= 0 && x < widthPx; k--, x++)
+            out[x] = (packed[i] >> k) & 1u ? 0x00 : 0xFF;
 }
 
 }  // namespace
@@ -43,12 +55,49 @@ bool JobStream::begin(iw_transport *t, const char *ippUri, uint8_t *ring,
         return false;
     std::memcpy(uri_, ippUri, ul + 1);
     connected_ = false;
+    tls_ = iw_uri_is_tls(ippUri) != 0;
     return true;
 }
 
+void JobStream::setTls(bool on) {
+    if (on == tls_)
+        return;
+    disconnect();
+    tls_ = on;
+    // Same printer, other scheme: the URI a printer sees must match the
+    // transport it arrived on.  uri_ is 192 bytes; host+port+path are
+    // bounded well below that (64+5+96).
+    std::snprintf(uri_, sizeof(uri_), "%s://%s:%u%s", on ? "ipps" : "ipp",
+                  host_, static_cast<unsigned>(port_), path_);
+}
+
+// Replace only the printer-uri attribute sent on the wire; the dial
+// target (host/port/path) stays as parsed from the config URI.  Used by
+// host tests relayed through a bridge that must present the printer's
+// real (ipp-vs-ipps, port-carrying) identity.
+void JobStream::setAttrUri(const char *uri) {
+    if (!uri)
+        return;
+    size_t n = std::strlen(uri);
+    if (n == 0 || n >= sizeof(uri_))
+        return;
+    std::memcpy(uri_, uri, n + 1);
+}
+
 bool JobStream::connect() {
-    if (connected_)
-        return true;
+    if (connected_) {
+        // Keep-alive connection from the previous page: the printer may
+        // have closed it while idle (Epson/HP do after a few seconds).  A
+        // dead socket must be replaced *before* the first byte, otherwise
+        // the page is lost mid-stream.  Nothing is expected to arrive
+        // between jobs, so a read is a pure liveness check.
+        uint8_t b;
+        int n = t_->read(t_, &b, 1);
+        if (n == IW_EAGAIN || n > 0)
+            return true;
+        disconnect();
+    }
+    t_->tls = tls_ ? 1 : 0;
     if (t_->connect(t_, host_, port_) != IW_OK) {
         disconnect();
         return false;
@@ -138,18 +187,16 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
         iw_http_resp_init(&resp_);
     }
 
-    const int bpl = band->bytesPerLine();
+    const int bpl = band->bytesPerLine();  // packed 1bpp per plane
     const bool color = geom.color;
-    const int bpp = color ? 3 : 1;
-    // A mono row is bpl packed bytes; a color row is widthPx srgb24
-    // pixels.  PackBits expands at most 2x (1-pixel runs encode to
-    // prefix+pixel), hence the 2*bpl+8 encoded sink and the rowCap below.
-    const size_t rowBytes =
-        color ? static_cast<size_t>(band->widthPx()) * 3
-              : static_cast<size_t>(bpl);
-    // Scratch: [encoded ≤2*rowBytes][16][prev row][white row][px buf].
-    // Mono only uses through [prev] plus a zero row in [white].
-    const size_t encNeed = rowBytes * 5 + 32;
+    const int bpp = color ? 3 : 1;  // encoder pixel stride, bytes
+    // The row handed to the encoder is wire pixels either way: widthPx
+    // sgray_8 bytes for mono (expanded from the packed band row below),
+    // widthPx srgb24 pixels for color.  PackBits expands at most 2x
+    // (1-pixel runs encode to prefix+pixel), hence the 2*rowBytes sink.
+    const size_t rowBytes = static_cast<size_t>(band->widthPx()) * bpp;
+    // Scratch: [encoded ≤2*rowBytes][16][prev row][pixel expansion buf].
+    const size_t encNeed = rowBytes * 4 + 16;
     const size_t rowCap = rowBytes * 2 + 32;
     if (bpl <= 0 || scratchCap_ < encNeed ||
         (color && band->planes() != 4)) {
@@ -214,11 +261,10 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
             else
                 encStarted_ = true;
         }
-        // Blank-row stand-ins live past [prev]; pxbuf is the composite
-        // target for color rows.  Mono blank = all-zero (paper); color
-        // blank = all-white, filled into pxbuf on demand below.
-        const uint8_t *blankRow = scratch_ + 3 * rowBytes + 16;
-        uint8_t *pxbuf = scratch_ + 4 * rowBytes + 16;
+        // pxbuf holds the row handed to the encoder: expanded gray
+        // pixels (mono) or composited srgb24 (color).  Blank rows are
+        // all-paper, i.e. 0xFF — under sgray_8 paper is white, not 0.
+        uint8_t *pxbuf = scratch_ + 3 * rowBytes + 16;
         while (!pageFailed_ && band->rowReady()) {
             if (off_ > 1024 && cap_ - off_ - len_ < rowCap) {
                 std::memmove(ring_, ring_ + off_, len_);
@@ -243,7 +289,11 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
             if (!pageFailed_) {
                 const uint8_t *pix;
                 if (!color) {
-                    pix = r.blank ? blankRow : r.data;
+                    if (r.blank)
+                        std::memset(pxbuf, 0xFF, rowBytes);
+                    else
+                        expandGrayRow(r.data, bpl, band->widthPx(), pxbuf);
+                    pix = pxbuf;
                 } else if (r.blank) {
                     std::memset(pxbuf, 0xFF, rowBytes);
                     pix = pxbuf;
@@ -351,7 +401,10 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
     band->streamEnd();
     if (resp_.close)
         disconnect();  // honor Connection: close; next page reconnects
-    if (resp_.ok) {
+    // HTTP 200 can still hide an IPP rejection (the EPSON's canned
+    // 0x0408 arrives behind exactly that).  Anything below 0x0100 is
+    // the successful-ok family.
+    if (resp_.ok && resp_.ippStatus < 0x0100) {
         pagesSent_++;
         return R_DONE;
     }

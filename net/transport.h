@@ -36,15 +36,22 @@ typedef struct iw_transport {
     /* Returns >0 bytes read, 0 for clean EOF (peer closed), negative iw_err. */
     int (*read)(struct iw_transport *t, uint8_t *buf, size_t cap);
     void (*close)(struct iw_transport *t);
+    /* Set before connect(): nonzero => TLS client session (ipps). The
+     * host socket transport has no TLS and ignores it. */
+    uint8_t tls;
 } iw_transport;
 
 /*
- * Split "ipp://host[:port][/path]" (also plain "host" or "host:port").
- * Empty/missing path becomes "/". port defaults to 631. Returns IW_OK or
+ * Split "ipp://host[:port][/path]" (also "ipps://", "http://", "https://",
+ * plain "host" or "host:port").  Empty/missing path becomes "/". port
+ * defaults to 631 (the IANA port for both ipp and ipps). Returns IW_OK or
  * IW_EPROTO. Buffers are NUL-terminated.
  */
 iw_err iw_uri_split(const char *uri, char *host, size_t hostcap,
                     uint16_t *port, char *path, size_t pathcap);
+
+/* Nonzero when the URI scheme means TLS ("ipps://" or "https://"). */
+int iw_uri_is_tls(const char *uri);
 
 #ifdef __cplusplus
 }

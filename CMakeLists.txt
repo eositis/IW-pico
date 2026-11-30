@@ -72,7 +72,11 @@ if(IW_PICO_FIRMWARE)
     # lwipopts.h (SDK feature libs are INTERFACE sources, compiled into
     # this target, so they see it).  The Lite W runs the radio on PIO1,
     # which a2pico2.c leaves free when a2_radio is detected.
-    pico_cyw43_arch_lwip_threadsafe_background)
+    pico_cyw43_arch_lwip_threadsafe_background
+    # TLS client for IPPS (printers that answer plain IPP with 426).  The
+    # mbedTLS feature set lives in mbedtls_config.h at the project root.
+    pico_lwip_mbedtls
+    pico_mbedtls)
   # The generated PIO header lands in the root build dir and the `a2pico`
   # interface target carries its include dir + ordering (pico_generate_pio_
   # header runs inside the deferred a2pico_init, same as upstream demos).

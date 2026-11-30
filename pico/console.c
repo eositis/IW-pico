@@ -149,7 +149,7 @@ static void show_status(iw_console *c) {
              g->page_size ? "a4" : "letter", (unsigned)g->dpi,
              g->color_mode ? "color" : "mono",
              g->pwg_color == 2   ? "srgb24"
-             : g->pwg_color == 1 ? "gray1"
+             : g->pwg_color == 1 ? "gray8"
                                  : "auto",
              g->auto_lf ? "on" : "off", (unsigned)g->idle_flush_s, rb);
     c->puts_msg(c->print_ctx, buf);
@@ -242,7 +242,7 @@ bool iw_console_exec(iw_console *c, const char *line) {
             return commit(c, &before, false);
         }
         if (!uri_ok(arg)) {
-            say(c, "invalid: need ipp://host[:port][/path]");
+            say(c, "invalid: need ipp[s]://host[:port][/path]");
             return false;
         }
         snprintf(c->cfg->ipp_uri, sizeof c->cfg->ipp_uri, "%s", arg);
@@ -301,8 +301,8 @@ bool iw_console_exec(iw_console *c, const char *line) {
         size_t n2 = token(rest, &r2);
         uint32_t v;
         if (!parse_u32(rest, n2, &v) || v < 72 || v > 1440 ||
-            1440 % v != 0 || *skip_spaces(r2)) {
-            say(c, "invalid: dpi must be 72..1440 and divide 1440");
+            *skip_spaces(r2)) {
+            say(c, "invalid: dpi must be 72..1440 (300 recommended)");
             return false;
         }
         c->cfg->dpi = (uint16_t)v;
@@ -321,13 +321,17 @@ bool iw_console_exec(iw_console *c, const char *line) {
     if (word("pwgcolor")) {
         char arg[8];
         rest_arg(rest, arg, sizeof arg);
-        if (one_word(arg, "auto") || one_word(arg, "gray1") ||
-            one_word(arg, "srgb24")) {
-            c->cfg->pwg_color =
-                one_word(arg, "srgb24") ? 2 : one_word(arg, "gray1") ? 1 : 0;
+        if (one_word(arg, "auto") || one_word(arg, "gray8") ||
+            one_word(arg, "gray1") || one_word(arg, "srgb24")) {
+            c->cfg->pwg_color = one_word(arg, "srgb24")
+                                    ? 2
+                                    : (one_word(arg, "gray8") ||
+                                       one_word(arg, "gray1"))
+                                            ? 1
+                                            : 0;
             return commit(c, &before, true);
         }
-        say(c, "usage: pwgcolor auto | gray1 | srgb24");
+        say(c, "usage: pwgcolor auto | gray8 | srgb24");
         return false;
     }
     if (word("autolf")) {

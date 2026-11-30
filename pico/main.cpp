@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "hardware/adc.h"
 #include "hardware/gpio.h"
 #include "hardware/watchdog.h"
 #include "pico/multicore.h"
@@ -52,10 +53,11 @@ namespace {
 /* ---------------- static arenas (no heap beyond STL's small uses) ------ */
 alignas(8) uint8_t g_bandArena[224 * 1024];
 /* Ring needs one worst-case encoded row (2x PackBits expansion + chunk
- * framing): color srgb24 at 300 dpi is ~7.6 KB raw, ~15.4 KB worst case.
- * Scratch layout is 5 row-buffers + slack (see JobStream::page). */
-alignas(4) uint8_t g_jsRing[24 * 1024];
-alignas(4) uint8_t g_jsScratch[40 * 1024];
+ * framing): the widest wire row is color srgb24 at 720 dpi, 18360 B raw
+ * and ~36.8 KB worst case.  Scratch is 4 row-buffers + slack (see
+ * JobStream::page): ~73.5 KB for that same page. */
+alignas(4) uint8_t g_jsRing[40 * 1024];
+alignas(4) uint8_t g_jsScratch[80 * 1024];
 
 /* ---------------- device state ------------------------------------------ */
 iw_cfg g_cfg;
@@ -80,6 +82,11 @@ absolute_time_t g_netDeadline;    // join / DHCP budget
 absolute_time_t g_netRetry;       // when NET_OFF retries
 uint32_t g_netBackoffMs = 3000;   // 3 s .. 60 s
 bool g_staticApplied = false;
+/* Which PSK suite the next join asks for.  A WPA3-only AP ignores a
+ * WPA2 open-system auth and the driver then sits at join-state 0x0001
+ * ("auth never acked") — the same signature as an AP that never heard
+ * the frame.  Rotate after that stall, and keep the suite that worked. */
+int g_authTry = 0;
 
 uint32_t cfg_country(void) {
     char a = g_cfg.country[0], b = g_cfg.country[1];
@@ -106,33 +113,95 @@ bool net_ensure_radio(void) {
         return false;
     }
     cyw43_arch_enable_sta_mode();
+#ifdef CYW43_WL_GPIO_SMPS_PIN
+    /* WL_GPIO1 high holds the onboard regulator in PWM mode (lower 3V3
+     * ripple at light load) — cheap insurance for radio RX on USB power. */
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_SMPS_PIN, true);
+#endif
+    /* Always-on radio: a wall-powered printer card gains nothing from
+     * power save, and it adds latency to the first DHCP/ARP exchanges. */
+    cyw43_wifi_pm(&cyw43_state, CYW43_NONE_PM);
     g_cyw43Inited = true;
+    printf("net: radio up\r\n");
+    return true;
+}
+
+constexpr int kAuthSuites = 3;
+
+uint32_t sta_auth_type(void) {
+    if (!g_cfg.psk[0]) return CYW43_AUTH_OPEN;
+    switch (g_authTry % kAuthSuites) {
+    case 1: return CYW43_AUTH_WPA3_SAE_AES_PSK;
+    case 2: return CYW43_AUTH_WPA2_MIXED_PSK;
+    default: return CYW43_AUTH_WPA2_AES_PSK;
+    }
+}
+
+const char *sta_auth_name(uint32_t auth) {
+    if (auth == CYW43_AUTH_OPEN) return "open";
+    if (auth == CYW43_AUTH_WPA3_SAE_AES_PSK) return "wpa3-sae";
+    if (auth == CYW43_AUTH_WPA2_MIXED_PSK) return "wpa2-mixed";
+    return "wpa2";
+}
+
+/* Leave only when a previous attempt or link is still live, then wait
+ * until DISASSOC has cleared wifi_join_state, so the next join does not
+ * race the previous session's teardown event. */
+void sta_quiesce(void) {
+    int ls = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
+    if (ls == CYW43_LINK_DOWN) return;
+    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+    absolute_time_t until = make_timeout_time_ms(400);
+    while (!time_reached(until)) {
+        cyw43_arch_lwip_begin();
+        uint32_t js = cyw43_state.wifi_join_state;
+        cyw43_arch_lwip_end();
+        if ((js & 0x000fu) == 0) break;
+        sleep_ms(10);
+        watchdog_update();
+    }
+}
+
+/* bssid null: firmware scan-and-select.  Otherwise an anchored join at
+ * a scanned BSSID and channel.  err receives a short reason on failure. */
+bool sta_begin_join(const uint8_t *bssid, uint32_t channel, char *err,
+                    size_t errcap) {
+    if (!net_ensure_radio()) {
+        snprintf(err, errcap, "cyw43 unavailable");
+        return false;
+    }
+    sta_quiesce();
+    uint32_t auth = sta_auth_type();
+    const char *key = g_cfg.psk[0] ? g_cfg.psk : nullptr;
+    int e;
+    if (bssid) {
+        e = cyw43_wifi_join(&cyw43_state, strlen(g_cfg.ssid),
+                            (const uint8_t *)g_cfg.ssid,
+                            key ? strlen(key) : 0,
+                            (const uint8_t *)(key ? key : ""), auth, bssid,
+                            channel);
+    } else {
+        e = cyw43_arch_wifi_connect_async(g_cfg.ssid, key, auth);
+    }
+    if (e != 0) {
+        snprintf(err, errcap, "connect start failed (%d)", e);
+        return false;
+    }
+    g_netState = NET_CONNECTING;
+    g_netDeadline = make_timeout_time_ms(25000);
+    printf("net: joining \"%s\" (%s)\r\n", g_cfg.ssid, sta_auth_name(auth));
+    err[0] = '\0';
     return true;
 }
 
 bool net_start(void) {
     if (!g_cfg.ssid[0]) { g_netState = NET_OFF; return false; }
-    if (!net_ensure_radio()) {
+    char err[48];
+    if (!sta_begin_join(nullptr, 0, err, sizeof err)) {
+        printf("!! wifi %s; retrying\r\n", err);
         net_schedule_retry();
         return false;
     }
-    /* Drop any half-dead session first.  Retrying join straight after a
-     * BADAUTH or a stall otherwise carries AP- and wl-side residue that
-     * can make the next attempt get silently ignored (the classic pico-w
-     * retry idiom is disconnect-then-connect). */
-    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
-    uint32_t auth = g_cfg.psk[0] ? CYW43_AUTH_WPA2_AES_PSK : CYW43_AUTH_OPEN;
-    int e = cyw43_arch_wifi_connect_async(g_cfg.ssid,
-                                          g_cfg.psk[0] ? g_cfg.psk : NULL,
-                                          auth);
-    if (e != 0) {
-        printf("!! wifi connect start failed (%d); retrying\r\n", e);
-        net_schedule_retry();
-        return false;
-    }
-    g_netState = NET_CONNECTING;
-    g_netDeadline = make_timeout_time_ms(25000);
-    printf("net: joining \"%s\"\r\n", g_cfg.ssid);
     return true;
 }
 
@@ -190,9 +259,20 @@ static const char *link_word(int ls) {
  * rung of the ladder the AP last acknowledged:
  * scan -> (0x200) auth -> (0x400) assoc -> (0x800) keyed. */
 static const char *stall_step(uint32_t js) {
-    if (!(js & 0x0200)) return "auth never acked (ap lockout?)";
+    if (!(js & 0x0200)) return "auth never acked";
     if (!(js & 0x0400)) return "assoc never acked (pmf-required?)";
     return "handshake stuck (eapol blocked?)";
+}
+
+/* A stalled or rejected PSK join tries the next suite.  Back off hard
+ * only after wpa2, wpa3-sae and wpa2-mixed have each failed once. */
+void sta_advance_auth(void) {
+    if (!g_cfg.psk[0]) return;
+    g_authTry++;
+    if ((g_authTry % kAuthSuites) != 0)
+        g_netBackoffMs = 3000;
+    else if (g_netBackoffMs < 30000)
+        g_netBackoffMs = 30000;
 }
 
 void net_tick(void) {
@@ -200,19 +280,31 @@ void net_tick(void) {
         if (g_cfg.ssid[0] && time_reached(g_netRetry)) net_start();
         return;
     }
-    int ls = cyw43_wifi_link_status(&cyw43_state, CYW43_ITF_STA);
+    /* cyw43_tcpip_link_status, not cyw43_wifi_link_status: the latter only
+     * reports join progress.  When a join completes the driver resets its
+     * join state to 0x0001 (same value as "join just started"), so the
+     * wifi-only call can never say UP and a successful association reads
+     * as a stalled join.  The tcpip variant adds UP / NOIP from the netif. */
+    int ls = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
     switch (g_netState) {
     case NET_OFF:
         if (g_cfg.ssid[0] && time_reached(g_netRetry)) net_start();
         break;
     case NET_CONNECTING:
-        if (ls == CYW43_LINK_UP) {
+        if (ls == CYW43_LINK_UP || ls == CYW43_LINK_NOIP) {
             g_netState = NET_LINKED;
             g_netBackoffMs = 3000;
             g_netDeadline = make_timeout_time_ms(15000);
-            printf("net: associated; %s\r\n", g_cfg.ip ? "static ip" : "dhcp");
+            printf("net: associated (%s); %s\r\n",
+                   sta_auth_name(sta_auth_type()),
+                   g_cfg.ip ? "static ip" : "dhcp");
         } else if (ls == CYW43_LINK_BADAUTH) {
-            net_down_msg("auth failed (check password)");
+            const char *was = sta_auth_name(sta_auth_type());
+            sta_advance_auth();
+            char why[80];
+            snprintf(why, sizeof why, "auth failed on %s (check password), next %s",
+                     was, sta_auth_name(sta_auth_type()));
+            net_down_msg(why);
         } else if (ls == CYW43_LINK_NONET) {
             net_down_msg("ssid not found (5ghz-only/hidden/wrong ssid)");
         } else if (time_reached(g_netDeadline)) {
@@ -221,9 +313,11 @@ void net_tick(void) {
                 cyw43_arch_lwip_begin();
                 uint32_t js = cyw43_state.wifi_join_state;
                 cyw43_arch_lwip_end();
-                snprintf(why, sizeof why, "no join (%s 0x%04x)",
-                         stall_step(js), (unsigned)js);
-                if (g_netBackoffMs < 30000) g_netBackoffMs = 30000;
+                const char *was = sta_auth_name(sta_auth_type());
+                sta_advance_auth();
+                snprintf(why, sizeof why, "no join (%s 0x%04x on %s), next %s",
+                         stall_step(js), (unsigned)js, was,
+                         sta_auth_name(sta_auth_type()));
             } else {
                 snprintf(why, sizeof why, "no join (%s)", link_word(ls));
             }
@@ -239,7 +333,7 @@ void net_tick(void) {
             const ip4_addr_t *a = netif_ip4_addr(netif_default);
             printf("net: up %d.%d.%d.%d\r\n", (int)ip4_addr1(a),
                    (int)ip4_addr2(a), (int)ip4_addr3(a), (int)ip4_addr4(a));
-        } else if (ls != CYW43_LINK_UP) {
+        } else if (ls != CYW43_LINK_UP && ls != CYW43_LINK_NOIP) {
             net_down_msg("link lost");
         } else if (time_reached(g_netDeadline)) {
             net_down_msg("no address (dhcp timeout)");
@@ -269,7 +363,7 @@ pwg::PageGeom make_geom(const BandPaper &band, const iw_cfg &cfg) {
     } else {
         g.widthPt = 612;
         g.heightPt = 792;
-        g.mediaName = "na_letter_8.5x11";
+        g.mediaName = "na_letter_8.5x11in";
     }
     return g;
 }
@@ -278,6 +372,13 @@ pwg::PageGeom make_geom(const BandPaper &band, const iw_cfg &cfg) {
  * iw_lwip_acquire cannot fail at boot (console `test` takes slot 1 only
  * while it runs). */
 iw_transport *g_net = nullptr;
+
+/* Job-stream TLS auto-detection state (see tls_autodetect). */
+bool g_tlsProbed = false;
+absolute_time_t g_tlsProbeNext;
+
+/* Rows one input byte can ink (BandPaper::burstRowsFor), for backpressure. */
+int g_burstRows = 64;
 
 /* Bring band/printer/jobstream in line with g_cfg. */
 bool reinit_dev(bool full) {
@@ -288,10 +389,12 @@ bool reinit_dev(bool full) {
         p.color = g_cfg.color_mode != 0 && g_cfg.pwg_color == 2;
         p.rollback = g_cfg.rollback_rows ? g_cfg.rollback_rows : 384;
         bool ok = false;
-        for (int slots : {768, 512, 384, 256, 192, 128}) {
+        for (int slots : {768, 512, 384, 256, 192, 128, 96, 64, 48, 32}) {
             p.ringSlots = slots;
             // validParams wants ringSlots >= 2*rollback + 2; color keeps
             // four planes per row, so the ladder shrinks the ring first.
+            // At 720 dpi color reaches the tail of the ladder (~4.6 KB
+            // per row slot); mono still lands near the top.
             p.rollback = MIN(p.rollback, slots / 2 - 1);
             if (BandPaper::validParams(p) &&
                 BandPaper::arenaBytes(p) <= sizeof g_bandArena &&
@@ -306,8 +409,11 @@ bool reinit_dev(bool full) {
             return false;
         }
         g_geom = make_geom(g_band, g_cfg);
+        g_burstRows = BandPaper::burstRowsFor(g_cfg.dpi);
     }
     g_printer->setAutoLineFeed(g_cfg.auto_lf != 0);
+    g_tlsProbed = false;
+    g_tlsProbeNext = make_timeout_time_ms(0);
     if (!g_jobs.begin(g_net, g_cfg.ipp_uri, g_jsRing, sizeof g_jsRing,
                       g_jsScratch, sizeof g_jsScratch))
         printf("!! bad ipp uri '%s' (printing disabled)\n", g_cfg.ipp_uri);
@@ -329,6 +435,7 @@ void net_restart(void) {
     }
     g_netState = NET_OFF;
     g_netBackoffMs = 3000;
+    g_authTry = 0;
     g_staticApplied = false;
     if (g_cfg.ssid[0]) {
         net_start();
@@ -384,13 +491,15 @@ void status_extra(void *, char *out, size_t cap) {
     }
     snprintf(out, cap,
              "up %llus  rx %lu  band live %d  queued %d  drop p%lu/i%lu\r\n"
-             "net %s%s  sent %u  failed %u  last http %u  ring %d",
+             "net %s%s  tls %s  sent %u  failed %u  last http %u/0x%04x  ring %d",
              (unsigned long long)up, (unsigned long)g_rxBytes,
              g_band.liveRows(), g_band.pagesQueued(),
              (unsigned long)g_band.droppedPages(),
              (unsigned long)g_band.droppedInkRows(), ns, ipstr,
+             g_jobs.tls() ? "on" : "off",
              (unsigned)g_jobs.pagesSent(), (unsigned)g_jobs.pagesFailed(),
-             (unsigned)g_jobs.lastStatus(), (int)g_jobs.ringPending());
+             (unsigned)g_jobs.lastStatus(), (unsigned)g_jobs.lastIppStatus(),
+             (int)g_jobs.ringPending());
 }
 
 iw_console g_console;
@@ -455,9 +564,11 @@ size_t build_get_attrs(uint8_t *b, size_t cap, const char *uri) {
         const char *val; /* NULL => value is uri */
         size_t vlen;
     };
+    /* value-tag byte doubles as the syntax tag: 0x47 charset,
+     * 0x48 natural-language, 0x45 uri, 0x44 keyword (RFC 8010 4.2.14). */
     static const Attr attrs[] = {
-        {0x41, "attributes-charset", "utf-8", 5},
-        {0x42, "attributes-natural-language", "en-us", 5},
+        {0x47, "attributes-charset", "utf-8", 5},
+        {0x48, "attributes-natural-language", "en", 2},
         {0x45, "printer-uri", nullptr, 0},
         {0x44, "requested-attributes", "printer-name", 12},
     };
@@ -559,7 +670,7 @@ bool console_scan(void *, char *out, size_t cap) {
     }
     /* The wl must be idle to scan: stop any join attempt and park the
      * connect state machine; net_tick rejoins a few seconds later. */
-    cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+    sta_quiesce();
     g_netState = NET_OFF;
 
     memset(&g_scan, 0, sizeof g_scan);
@@ -625,61 +736,51 @@ bool console_join(void *, const char *arg, char *out, size_t cap) {
                      g_scan.n);
         else {
             ScanSlot &sl = g_scan.slot[n - 1];
-            uint32_t auth = g_cfg.psk[0] ? CYW43_AUTH_WPA2_AES_PSK
-                                         : CYW43_AUTH_OPEN;
-            cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
-            int e = cyw43_wifi_join(
-                &cyw43_state, strlen(g_cfg.ssid),
-                (const uint8_t *)g_cfg.ssid, strlen(g_cfg.psk),
-                (const uint8_t *)g_cfg.psk, auth, sl.bssid, (uint32_t)sl.ch);
-            if (e) {
-                snprintf(out, cap, "join: bcmd failed (%d)", e);
+            char err[48];
+            if (!sta_begin_join(sl.bssid, (uint32_t)sl.ch, err, sizeof err)) {
+                snprintf(out, cap, "join: %s", err);
                 g_netBackoffMs = 3000;
                 net_schedule_retry();
             } else {
-                g_netState = NET_CONNECTING;
-                g_netDeadline = make_timeout_time_ms(25000);
                 snprintf(out, cap,
-                         "join: %02x:%02x:%02x:%02x:%02x:%02x ch%d, "
+                         "join: %02x:%02x:%02x:%02x:%02x:%02x ch%d %s, "
                          "watching 25 s",
                          sl.bssid[0], sl.bssid[1], sl.bssid[2], sl.bssid[3],
-                         sl.bssid[4], sl.bssid[5], sl.ch);
+                         sl.bssid[4], sl.bssid[5], sl.ch,
+                         sta_auth_name(sta_auth_type()));
             }
         }
     }
     return out[0] != '\0';
 }
 
-bool console_probe(void *, char *out, size_t cap) {
-    if (!iw_lwip_net_ready()) {
-        snprintf(out, cap, "test: net down (%s)",
-                 g_netState == NET_CONNECTING ? "joining"
-                 : g_netState == NET_LINKED   ? "no ip"
-                                              : "off");
-        return false;
-    }
-    char host[64], path[96];
-    uint16_t port = 631;
-    if (iw_uri_split(g_cfg.ipp_uri, host, sizeof host, &port, path,
-                     sizeof path) != IW_OK) {
-        snprintf(out, cap, "test: bad ipp uri '%s'", g_cfg.ipp_uri);
-        return false;
-    }
-    iw_transport *t = iw_lwip_acquire();
-    if (!t) {
-        snprintf(out, cap, "test: both transports busy");
-        return false;
-    }
+/* One Get-Printer-Attributes round trip on `t` (plain or TLS per `tls`).
+ * Any complete HTTP reply -- even 426 or an IPP error -- is a definitive
+ * answer from the printer; only transport failures leave `step` short of
+ * PS_REPLY. */
+enum ProbeStep { PS_CONNECT_FAIL, PS_NO_REPLY, PS_REPLY };
+struct ProbeOut {
+    ProbeStep step;
+    iw_err connectErr;
+    iw_http_resp r;
+    bool bad;     /* unparsable HTTP */
+    int ms;
+};
+
+void ipp_probe(iw_transport *t, bool tls, const char *host, uint16_t port,
+               const char *path, const char *uri, ProbeOut *o) {
+    memset(o, 0, sizeof *o);
+    iw_http_resp_init(&o->r);
+    t->tls = tls ? 1 : 0;
     int64_t t0 = time_us_64();
-    iw_err e = t->connect(t, host, port);
-    if (e != IW_OK) {
-        snprintf(out, cap, "test: connect %s:%u failed (%d)", host,
-                 (unsigned)port, (int)e);
-        iw_lwip_release(t);
-        return false;
+    o->connectErr = t->connect(t, host, port);
+    if (o->connectErr != IW_OK) {
+        o->step = PS_CONNECT_FAIL;
+        o->ms = (int)((time_us_64() - t0) / 1000);
+        return;
     }
     uint8_t body[384];
-    size_t blen = build_get_attrs(body, sizeof body, g_cfg.ipp_uri);
+    size_t blen = build_get_attrs(body, sizeof body, uri);
     char head[320];
     int hn = snprintf(head, sizeof head,
                       "POST %s HTTP/1.1\r\nHost: %s:%u\r\n"
@@ -691,17 +792,14 @@ bool console_probe(void *, char *out, size_t cap) {
               net_write_all(t, (const uint8_t *)head, (size_t)hn, 4000) &&
               net_write_all(t, body, blen, 4000);
 
-    iw_http_resp r;
-    iw_http_resp_init(&r);
-    bool bad = false;
     absolute_time_t dl = make_timeout_time_ms(8000);
-    while (ok && !r.complete && !bad) {
+    while (ok && !o->r.complete && !o->bad) {
         uint8_t buf[128];
         int n = t->read(t, buf, sizeof buf);
         if (n > 0) {
-            for (int i = 0; i < n && !r.complete; i++)
-                if (iw_http_resp_byte(&r, buf[i]) != IW_OK) {
-                    bad = true;
+            for (int i = 0; i < n && !o->r.complete; i++)
+                if (iw_http_resp_byte(&o->r, buf[i]) != IW_OK) {
+                    o->bad = true;
                     break;
                 }
         } else if (n == 0) {
@@ -714,15 +812,138 @@ bool console_probe(void *, char *out, size_t cap) {
             watchdog_update();
         }
     }
-    int ms = (int)((time_us_64() - t0) / 1000);
-    if (r.complete && !bad)
-        snprintf(out, cap, "test: %s:%u -> http %u (%d ms)%s", host,
-                 (unsigned)port, (unsigned)r.status, ms,
-                 r.ok ? "" : " [non-2xx]");
-    else
-        snprintf(out, cap, "test: %s:%u -> %s (%d ms)", host, (unsigned)port,
-                 ok ? "truncated response" : "write failed", ms);
-    ok = ok && !bad && r.complete && r.ok;
+    o->ms = (int)((time_us_64() - t0) / 1000);
+    o->step = (o->r.complete && !o->bad) ? PS_REPLY : PS_NO_REPLY;
+    t->close(t);
+}
+
+/* printer-uri for a probe: the configured URI as-is for plain; for TLS
+ * the same host:port/path under ipps://, as a CUPS client would send. */
+void probe_uri(char *out, size_t cap, bool tls, const char *host,
+               uint16_t port, const char *path) {
+    if (!tls) {
+        snprintf(out, cap, "%s", g_cfg.ipp_uri);
+        if (iw_uri_is_tls(out) || strstr(out, "://") == nullptr)
+            snprintf(out, cap, "ipp://%s:%u%s", host, (unsigned)port, path);
+        return;
+    }
+    snprintf(out, cap, "ipps://%s:%u%s", host, (unsigned)port, path);
+}
+
+/* Job-stream TLS auto-detection state.  A printer that refuses plain IPP
+ * answers 426 Upgrade Required (Epson and a growing list of HP/Brother/
+ * Canon firmware).  Detection costs one small plain request per boot or
+ * URI change, so any printer -- not one specific model -- works with the
+ * default `ipp ipp://host/...` setting; `ipp ipps://...` skips it. */
+void tls_autodetect(void) {
+    if (g_tlsProbed)
+        return;
+    if (g_jobs.tls()) { /* explicit ipps:// */
+        g_tlsProbed = true;
+        return;
+    }
+    if (!time_reached(g_tlsProbeNext))
+        return;
+    char host[64], path[96], uri[192];
+    uint16_t port = 631;
+    if (iw_uri_split(g_cfg.ipp_uri, host, sizeof host, &port, path,
+                     sizeof path) != IW_OK) {
+        g_tlsProbed = true;
+        return;
+    }
+    iw_transport *t = iw_lwip_acquire();
+    if (!t)
+        return; /* console `test` holds slot 1; retry next page */
+    probe_uri(uri, sizeof uri, false, host, port, path);
+    ProbeOut o;
+    ipp_probe(t, false, host, port, path, uri, &o);
+    if (o.step != PS_REPLY) {
+        /* Printer asleep/unreachable: don't re-probe on every loop pass. */
+        g_tlsProbeNext = make_timeout_time_ms(10000);
+        iw_lwip_release(t);
+        return;
+    }
+    g_tlsProbed = true;
+    if (o.r.status == 426) {
+        probe_uri(uri, sizeof uri, true, host, port, path);
+        ProbeOut o2;
+        ipp_probe(t, true, host, port, path, uri, &o2);
+        if (o2.step == PS_REPLY) {
+            g_jobs.setTls(true);
+            printf("net: printer requires TLS (http 426); using ipps\r\n");
+        } else {
+            printf("net: printer requires TLS but the TLS connect failed "
+                   "(%d); try `test`\r\n",
+                   (int)o2.connectErr);
+        }
+    }
+    iw_lwip_release(t);
+}
+
+bool console_probe(void *, char *out, size_t cap) {
+    if (!iw_lwip_net_ready()) {
+        snprintf(out, cap, "test: net down (%s)",
+                 g_netState == NET_CONNECTING ? "joining"
+                 : g_netState == NET_LINKED   ? "no ip"
+                                              : "off");
+        return false;
+    }
+    char host[64], path[96], uri[192];
+    uint16_t port = 631;
+    if (iw_uri_split(g_cfg.ipp_uri, host, sizeof host, &port, path,
+                     sizeof path) != IW_OK) {
+        snprintf(out, cap, "test: bad ipp uri '%s'", g_cfg.ipp_uri);
+        return false;
+    }
+    /* A kept-alive TLS session on the job slot would hold ~40 KB of RAM
+     * the second handshake needs; drop it when no page is in flight. */
+    if (!g_band.streamActive() && g_jobs.ringPending() == 0)
+        g_jobs.release();
+    iw_transport *t = iw_lwip_acquire();
+    if (!t) {
+        snprintf(out, cap, "test: both transports busy");
+        return false;
+    }
+    bool wantTls = g_jobs.tls();
+    probe_uri(uri, sizeof uri, wantTls, host, port, path);
+    ProbeOut o;
+    ipp_probe(t, wantTls, host, port, path, uri, &o);
+    const char *mode = wantTls ? "ipps" : "ipp";
+    bool ok = false;
+    if (o.step == PS_REPLY && o.r.status == 426 && !wantTls) {
+        /* "Upgrade Required: TLS": retry the way the job stream will. */
+        probe_uri(uri, sizeof uri, true, host, port, path);
+        ProbeOut o2;
+        ipp_probe(t, true, host, port, path, uri, &o2);
+        if (o2.step == PS_REPLY) {
+            g_jobs.setTls(true);
+            g_tlsProbed = true;
+            snprintf(out, cap,
+                     "test: %s:%u plain ipp -> 426 (needs TLS); ipps -> http "
+                     "%u (%d ms)%s; printing will use ipps",
+                     host, (unsigned)port, (unsigned)o2.r.status, o2.ms,
+                     o2.r.ok ? "" : " [non-2xx]");
+            ok = o2.r.ok;
+        } else {
+            snprintf(out, cap,
+                     "test: %s:%u plain ipp -> 426 (needs TLS); ipps connect "
+                     "failed (%d, %d ms)",
+                     host, (unsigned)port, (int)o2.connectErr, o2.ms);
+        }
+    } else if (o.step == PS_CONNECT_FAIL) {
+        snprintf(out, cap, "test: connect %s:%u (%s) failed (%d, %d ms)",
+                 host, (unsigned)port, mode, (int)o.connectErr, o.ms);
+    } else if (o.step == PS_REPLY) {
+        snprintf(out, cap, "test: %s:%u (%s) -> http %u (%d ms)%s", host,
+                 (unsigned)port, mode, (unsigned)o.r.status, o.ms,
+                 o.r.ok ? "" : " [non-2xx]");
+        ok = o.r.ok;
+    } else {
+        snprintf(out, cap, "test: %s:%u (%s) -> %s (%d ms)", host,
+                 (unsigned)port, mode,
+                 o.bad ? "unparsable response" : "no/truncated response",
+                 o.ms);
+    }
     iw_lwip_release(t);
     return ok;
 }
@@ -797,11 +1018,19 @@ int main() {
     con.join_ctx = nullptr;
 
     a2pico_init(board);
+    /* a2pico2.c's radio detect leaves the ADC mux on GPIO29 (WL_CLK).
+     * Channel 4 is the temperature sensor, so the analog switch comes
+     * off the SPI clock before cyw43 claims the pin. */
+    adc_select_input(4);
     if (a2pico_led() >= 0) {  // not present on the Lite W
         gpio_init(a2pico_led());
         gpio_set_dir(a2pico_led(), GPIO_OUT);
     }
     gpio_init(kPinReset);  // already an input from a2pico; idempotent
+    /* Off the Apple II bus this pin floats and the edge IRQ in a2pico2.c
+     * storms.  A pull-up matches the slot's open-drain /RESET. */
+    if (a2pico_radio())
+        gpio_pull_up(kPinReset);
 
     printf("\r\niw-pico: Apple II ImageWriter -> IPP (PWG). Type `help`.\r\n");
     printf("band: %dx%dpx @%udpi %s, ring %d slots\r\n", g_band.widthPx(),
@@ -822,11 +1051,12 @@ int main() {
         /* 1. Apple II bytes -> ImageWriter decoder.  Stop draining when the
          * band ring fills: TDRE then clears in ser_status and the Apple II
          * driver waits, which is the whole backpressure story.
-         * burstRows=64: worst case inked by one already-buffered chunk
-         * (a 24-proportional-char graphics line at 1/6" ~ 40 rows). */
+         * g_burstRows (BandPaper::burstRowsFor) is the worst case one byte
+         * can add to the ring: a CR inks a line below the line feeds that
+         * preceded it.  Checked before every byte. */
         int got = 0;
         while (got < 64 && multicore_fifo_rvalid() &&
-               !g_band.backpressured(64)) {
+               !g_band.backpressured(g_burstRows)) {
             uint8_t b = (uint8_t)multicore_fifo_pop_blocking();
             g_printer->write(&b, 1);
             g_rxBytes++;
@@ -834,6 +1064,12 @@ int main() {
         }
         if (got) {
             g_rxActive = true;
+            g_lastRxUs = now;
+        } else if (multicore_fifo_rvalid()) {
+            /* Bytes are waiting but not being taken (ring backpressure, or
+             * the loop was blocked in a TLS connect): the Apple II is still
+             * sending, so this is not idleness.  Without this the 8 s idle
+             * timer fires mid-document and breaks the page early. */
             g_lastRxUs = now;
         }
 
@@ -853,14 +1089,20 @@ int main() {
             g_rxActive = false;
             g_printer->finish();
             g_band.finish();
+            /* One sheet per IPP job: the next print starts at the top of
+             * a fresh page, not where this one stopped. */
+            g_printer->newPage();
         }
 
         /* 4. Stream closed pages out (non-blocking).  Gated on net so an
          * unconfigured radio cannot stall the loop; a page queued while
          * offline waits for the link (band drops pages if it overflows). */
-        if ((g_band.streamActive() || g_band.pagesQueued()) &&
-            iw_lwip_net_ready())
+        if ((g_band.streamActive() || g_band.streamable()) &&
+            iw_lwip_net_ready()) {
+            if (!g_band.streamActive())
+                tls_autodetect(); /* before a page's first byte, not mid-page */
             g_jobs.page(&g_band, g_geom);
+        }
 
         /* 5. Console + Apple II reset watch. */
         console_poll();

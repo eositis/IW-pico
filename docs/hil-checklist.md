@@ -14,7 +14,8 @@ table at the end.
 - [ ] An IPP-reachable printer or CUPS queue on that network
       (`ipconfig`/`ping` it from a laptop first; CUPS: sharing on,
       `cupsd.conf` `BrowseAddress`/`Port 631` default is fine)
-- [ ] Apple IIe / IIc+ (unmodified), known-good slot
+- [ ] Apple IIe / IIc+ / IIGS (unmodified), known-good slot (on the
+      IIGS the slot ROM enumerates as "your card")
 
 ## 1. Build + flash
 
@@ -112,6 +113,13 @@ only provides the console, the bus runs off the slot).
       build line) prints on its own page; surrounding text unaffected
 - [ ] Bare `ESC` traffic (normal driver init, `ESC @`...) never
       triggers the status page and never prints a blank sheet
+- [ ] Graphics page: a BeagleWrite (or any ESC-K) screen dump in
+      **Normal** and again in **Near Letter Quality** — bands align,
+      no doubled/interleaved bands, **no bell from the Apple II**, and
+      nothing drawn on the Apple II screen
+      - if it fails: console `trace on`, reproduce the print, `trace
+        dump` — captures the decoded command stream plus slot stats
+        (`trace ssc` = stats only); keep the dump for diagnosis
 - [ ] No garbled output: if doubled lines → `autolf off`; if stair-
       stepped → leave `autolf on` (default)
 

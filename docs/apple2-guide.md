@@ -1,7 +1,8 @@
 # iw-pico — Apple II usage guide
 
 How to get paper out of a modern network printer from your Apple IIe /
-IIc+ with an a2pico2 **Lite W** card, without a computer in the loop.
+IIc+ / IIgs with an a2pico2 **Lite W** card, without a computer in the
+loop.
 
 ---
 
@@ -14,7 +15,22 @@ switches read as fixed:
 | Switch block | Value | Meaning |
 |---|---|---|
 | DIP 1 | `11101110` | **9600 baud, printer mode** |
-| DIP 2 | `01110000` | 1 stop bit, 40 columns, auto-LF |
+| DIP 2 | `01111100` | 1 stop bit, 80 columns, auto-LF |
+
+The `01111100` value deliberately reads **80 columns**, and that is not
+a column-width statement — nothing on the card counts columns. It is
+how the Super Serial ROM decides whether to echo every output byte to
+the Apple II's own screen while printing: 40 columns means "print to
+screen too", and with this card that turned graphics data into random
+glyphs on your text page and made every `CHR$(7)` inside a graphics
+stream ring the Apple II's bell. With the value above the ROM echoes
+nothing: graphics bytes are never drawn or belled on the Apple II
+screen, and `PR#n` text does not appear there either — output goes to
+the paper only, like a real serial printer.
+
+On an Apple IIGS the slot ROM enumerates as **"your card"** in the slot
+map; classic desk accessory / Applesoft `PR#n` printer output talks to
+it exactly as on the IIe.
 
 So anything that talks to an SSC printer port works: `PR#n` / `Pr#n`,
 ProDOS `PR#n` boot, AppleWorks "ImageWriter" drivers, and any software
@@ -79,10 +95,12 @@ closes idle connections).
 **Wi-Fi notes:** 2.4 GHz only (CYW43). A join tries WPA2-PSK, then
 WPA3-SAE, then WPA/WPA2 mixed, and stays with whichever suite
 associates. USB power is enough — the card does not have to be in the
-Apple II to join. `country` must match your legal WLAN domain. Prefer
-IP addresses in the URI: with a static IP config the card uses the
-**gateway as its DNS server**, so hostnames only resolve if your
-gateway does DNS.
+Apple II to join. `country` must match your legal WLAN domain.
+**Hostnames are accepted** in the IPP URI — `ipp://printer.local:631/
+ipp/print` works. With DHCP the card uses the DNS server your router
+hands out; with a static IP config it uses the **gateway as its DNS
+server**, so hostnames only resolve if your gateway does DNS — an IP
+address always works.
 
 **If joining fails**, the console names the reason (and `scan` lists
 what the radio actually hears): `ssid not found` → 5 GHz-only or
@@ -197,7 +215,7 @@ help status ssid password country ipp net page dpi color
 | `test` | IPP probe against the configured printer, HTTP status + ms |
 | `sample` | queue a canned self-test page through the pipeline |
 | `scan` | active 2.4 GHz survey: name, channel, RSSI, open/secured per AP (pauses the join for a few seconds, then rejoins) |
-| `trace on` / `off` / `dump` | record what the Apple II program sends as decoded commands (ESC T16, graphics blocks, CR/LF, feeds) and print them; for diagnosing programs that print wrongly |
+| `trace on` / `off` / `dump` / `ssc` | `on`: record what the Apple II program sends as decoded commands (ESC T16, graphics blocks, CR/LF, feeds); `dump`: print the recorded events plus a slot-counter snapshot; `ssc`: just the live SSC-side stats (FIFO stalls, long polls) — the thing to capture when a program prints wrongly |
 | `join <n>` | anchor-join the n-th network from the last `scan` (explicit bssid+channel, skipping the driver's internal select) |
 
 Invalid input is rejected with a `usage:`/`invalid:` message and is

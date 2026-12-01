@@ -48,7 +48,14 @@ the Apple II prints it.
 | a2pico2 (40 pin, no radio) | ✖ firmware boots but printing needs the radio |
 
 The card emulates the SSC in whichever slot it is plugged into; the
-6502 bus interface decodes the slot-select lines.
+6502 bus interface decodes the slot-select lines. The emulated DIP
+switches read 9600 baud, printer mode, and **80 columns** — deliberately
+not 40, because in 40-column mode the Super Serial ROM echoes every
+output byte to the Apple II's screen (graphics data would draw glyphs
+and every `CHR$(7)` would ring the bell). With this card nothing you
+print appears on the Apple II screen; output goes to the paper only.
+Works in any slot of an IIe/IIc+/IIgs; on the IIGS the ROM enumerates as
+"your card".
 
 ## Build & flash
 
@@ -114,7 +121,12 @@ with the work it was built from.
    Get-Printer-Attributes probe and reports the HTTP status) and `sample`
    (queues a canned self-test page through the real print pipeline).
    If joining fails, the reason is printed; `scan` lists nearby 2.4 GHz
-   networks so you can see what the radio actually hears.
+   networks so you can see what the radio actually hears. The URI host
+   may be an IP address or a hostname (`ipp://printer.local:631/
+   ipp/print`). If a program prints garbled output, `trace on`,
+   reproduce it from the Apple II, then `trace dump` — it prints what
+   the program actually sent plus live slot counters (`trace ssc` prints
+   just the counters).
 
 3. On the Apple II, select the card's slot as the printer (e.g. `Pr#7`
    from Applesoft, or the slot's printer driver) with any software that
@@ -135,7 +147,7 @@ First-boot bench checklist: **[docs/hil-checklist.md](docs/hil-checklist.md)**.
 | Wi-Fi | off (SSID unset) | `ssid` / `password` |
 | Country | `US` | `country` |
 | IP | DHCP | `net dhcp` / `net static ip gw mask` |
-| IPP URI | unset | `ipp ipp://host[:port][/path]` (port 631, path `/`) |
+| IPP URI | unset | `ipp ipp://host[:port][/path]` (port 631, path `/`; host = IP or hostname) |
 | Page | US Letter | `page letter \| a4` |
 | DPI | 300 (any value 72–1440; 300 is the network-printer standard) | `dpi` |
 | Color | mono | `color mono` / `color color` |

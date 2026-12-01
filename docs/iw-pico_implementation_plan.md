@@ -1,4 +1,31 @@
 IW‑Pico — Super Serial Card → ImageWriter emulation → PWG‑Raster → IPP on the A2Pico2Lite W
+
+## Status (December 2026) — read before the design text below
+
+Milestones 1–5 are **implemented** and running on the a2pico2 Lite W:
+text and BeagleWrite-style graphics print through TLS to a real IPP
+printer; settings, build stamp and diagnostics are live. The design
+narrative below is kept as written; these assumptions it states are now
+false:
+
+* **Default dpi is 300, not 240** (§B, §H, §I): 300 is the de-facto
+  network-printer standard; 72–1440 remains valid, `dpi 240` still
+  selectable.
+* **Print‑Job is chunked HTTP/1.1, not a pre‑known Content‑Length**
+  (§E): the job opens at first ink and streams, so the total raster
+  size is not known up front.
+* **`pwgcolor auto` sends bitonal `sbitsbinary` for mono pages and
+  `srgb24` for color pages** (§C, §E); 8‑bit gray is `gray8` (alias
+  `gray1`), and "gray1" no longer denotes the composite.
+* **The IPPS‑on‑426 upgrade (§E) is implemented**: one small plain
+  probe before the first page switches to direct TLS on the same port;
+  `status` shows `tls on`, `test` reports both attempts. The
+  "Get‑Printer‑Attributes result at boot decides gray1 vs srgb24"
+  sketch was replaced by this + `pwgcolor`.
+
+Follow-on work (discovery, Apple II panel, diagnostics reporting) is
+planned in [iw-pico-next-steps.md](iw-pico-next-steps.md).
+
 Goal
 Firmware for the A2Pico2Lite W (RP2350 + CYW43 Wi‑Fi) that:
 

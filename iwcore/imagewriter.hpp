@@ -43,6 +43,23 @@ public:
 
     int lineHeight() const { return lineHeight_; }
     bool pendingFeed() const { return pendingCR_; }
+    // True between commands: the next byte starts a new control code or a
+    // printable character, never graphics/custom-font data or a command
+    // argument.  Lets a caller watch for an in-band trigger without
+    // tripping over binary data that happens to look like one.
+    bool atGround() const { return state_ == State::Ground && !deselected_; }
+
+    // Diagnostic hook: one call per decoder event, no allocation, a null
+    // check when unset.  tag: 'c' CR (a=1 feed armed), 'l' LF, 'p' form
+    // feed, 'f' paper feed (a=dots, b=y after), 'e' ESC command char,
+    // 'N' numeric command (a=cmd char, b=value), 'P' one-byte parameter
+    // (a=cmd, b=byte), 'G' graphics block (a=columns, b=repeat mult),
+    // 't' printable character.
+    using TraceFn = void (*)(void *ctx, char tag, int a, int b);
+    void setTrace(TraceFn fn, void *ctx) {
+        trace_ = fn;
+        traceCtx_ = ctx;
+    }
 
 private:
     enum class State {
@@ -74,6 +91,14 @@ private:
     struct Rect {
         int x, y, w, h;
     };
+    // A graphics line can produce thousands of rects (8 per column); held
+    // until CR/LF they would take more heap than the RP2350 has spare once a
+    // TLS session is up.  Past this many the line is inked early; ink order
+    // within a line does not matter.
+    static constexpr size_t kMaxLineRects = 768;
+    void trimLine() {
+        if (line_.size() >= kMaxLineRects) flushLine();
+    }
 
     void byteIn(uint8_t raw);
     void ground(uint8_t ch);
@@ -110,6 +135,11 @@ private:
 
     Paper *paper_;
     State state_ = State::Ground;
+    TraceFn trace_ = nullptr;
+    void *traceCtx_ = nullptr;
+    void tr(char tag, int a = 0, int b = 0) {
+        if (trace_) trace_(traceCtx_, tag, a, b);
+    }
 
     int x_ = 0;
     int y_ = 0;
@@ -119,6 +149,13 @@ private:
     int feedDir_ = 1;
     int lastAdvance_ = 0;
     bool pendingCR_ = false;
+    // Auto-LF is on, yet the program closes lines with explicit CR+LF
+    // (a CR was followed by an LF that consumed the armed feed).  Such a
+    // program is written for a printer with auto-LF off, so later CRs must
+    // not feed on their own: BeagleWrite-style "LF, CR, ESC G data" would
+    // otherwise be pushed one extra line down by the CR.  Cleared per page
+    // (newPage), by ESC c and by switch changes.
+    bool crlfSeen_ = false;
 
     Quality quality_ = Quality::Draft;
     bool proportional_ = false;

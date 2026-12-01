@@ -173,6 +173,16 @@ err_t recv_cb(void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t err) {
 
 /* ------------------------------------------------------------------ */
 
+void (*g_waitHook)(void) = nullptr;
+
+inline void run_wait_hook() {
+    static bool inHook = false;
+    if (g_waitHook == nullptr || inHook) return;
+    inHook = true;
+    g_waitHook();
+    inHook = false;
+}
+
 /* Resolve host; returns true and fills *addr on success. Blocks with a
  * bounded budget, never holding the async lock while sleeping. */
 bool resolve(const char *host, ip4_addr_t *addr) {
@@ -192,6 +202,7 @@ bool resolve(const char *host, ip4_addr_t *addr) {
         if (time_reached(deadline)) return false;
         sleep_ms(5);
         watchdog_update();
+        run_wait_hook();
     }
 }
 
@@ -255,6 +266,7 @@ iw_err t_connect(iw_transport *t, const char *host, uint16_t port) {
         if (time_reached(deadline)) break;
         sleep_ms(2);
         watchdog_update();
+        run_wait_hook();
     }
 
     cyw43_arch_lwip_begin();
@@ -358,6 +370,10 @@ void t_close(iw_transport *t) {
 } /* namespace */
 
 /* ------------------------------------------------------------------ */
+
+extern "C" void iw_lwip_set_wait_hook(void (*fn)(void)) {
+    g_waitHook = fn;
+}
 
 extern "C" iw_transport *iw_lwip_acquire(void) {
     for (Slot &s : g_slots) {

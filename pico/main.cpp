@@ -15,7 +15,9 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <malloc.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "hardware/adc.h"
 #include "hardware/gpio.h"
@@ -47,6 +49,7 @@ extern "C" {
 
 #include "iwcore/bandpaper.hpp"
 #include "iwcore/imagewriter.hpp"
+#include "iwcore/tracelog.hpp"
 #include "net/http_ipp.h"
 #include "net/jobstream.h"
 #include "net/lwip_transport.h"
@@ -57,11 +60,14 @@ namespace {
 /* ---------------- static arenas (no heap beyond STL's small uses) ------ */
 alignas(8) uint8_t g_bandArena[224 * 1024];
 /* Ring needs one worst-case encoded row (2x PackBits expansion + chunk
- * framing): the widest wire row is color srgb24 at 720 dpi, 18360 B raw
- * and ~36.8 KB worst case.  Scratch is 4 row-buffers + slack (see
- * JobStream::page): ~73.5 KB for that same page. */
+ * framing).  Scratch is 4 row-buffers + slack (see JobStream::page).
+ * Sized for what is actually used -- 300 dpi gray8 needs ~10 KB, 300 dpi
+ * srgb24 ~31 KB, 400 dpi srgb24 ~41 KB -- because every byte left over is
+ * heap, and the heap (about 77 KB total) is shared by lwIP, mbedTLS and
+ * the ImageWriter decoder; running it dry reboots the card mid-print.
+ * Finer than 400 dpi srgb24 fails the page cleanly (see JobStream). */
 alignas(4) uint8_t g_jsRing[40 * 1024];
-alignas(4) uint8_t g_jsScratch[80 * 1024];
+alignas(4) uint8_t g_jsScratch[41 * 1024];
 
 /* ---------------- device state ------------------------------------------ */
 iw_cfg g_cfg;
@@ -72,6 +78,37 @@ pwg::PageGeom g_geom;
 uint32_t g_rxBytes = 0;
 bool g_rxActive = false;                    // bytes since last flush check
 int64_t g_lastRxUs = 0;
+TraceLog g_trace;                           // `trace on|off|dump`
+/* Longest time the main loop went without servicing a non-empty SIO FIFO
+ * (a blocked loop; ring backpressure does not count).  The Apple II sees TDRE low for that long; a host
+ * program with a short printer timeout beeps/retries when it is large. */
+int64_t g_lastPumpUs = 0;
+uint32_t g_maxPumpGapMs = 0;
+int64_t g_noPopSinceUs = 0;
+uint32_t g_seenLongCnt = 0;
+/* Gaps with no byte from the Apple II (FIFO empty, loop running): the
+ * program was busy elsewhere -- computing, waiting on the disk or keyboard,
+ * ringing the bell (BELL is ~100 ms).  Bins: 40-90, 90-130, 130-300, >300 ms. */
+int64_t g_lastByteUs = 0;
+uint32_t g_quietBin[4] = {0, 0, 0, 0};
+uint32_t g_quietWorstMs = 0;
+uint32_t g_maxStallMs = 0;
+extern "C" char __StackLimit;
+/* Heap headroom: free = freed chunks + untouched space up to the stack.
+ * g_minHeapFree is the low-water mark seen (sampled, so a lower brief dip
+ * can slip through).  A crash on big prints usually means this hit 0. */
+uint32_t g_minHeapFree = 0xFFFFFFFFu;
+uint32_t heap_free_now(void) {
+    struct mallinfo mi = mallinfo();
+    return (uint32_t)mi.fordblks + (uint32_t)(&__StackLimit - (char *)sbrk(0));
+}
+void sample_heap(void) {
+    uint32_t f = heap_free_now();
+    if (f < g_minHeapFree)
+        g_minHeapFree = f;
+}
+const char *g_bootReason = "power-on";
+constexpr uint32_t kRebootMagic = 0xB007B007u;  // longest TDRE-low stretch (backpressure or blocked)
 
 /* ---------------- network bring-up --------------------------------------
  * cyw43 runs on the threadsafe-background async context: lwIP is serviced
@@ -484,12 +521,15 @@ void console_after_change(void *, bool full) {
 }
 
 void console_reboot(void *) {
+    watchdog_hw->scratch[0] = kRebootMagic;  // tells the next boot this was on purpose
     watchdog_enable(50, true);
     for (;;)
         ;
 }
 
 void status_extra(void *, char *out, size_t cap) {
+    board_stats_t bs;
+    board_stats(&bs);
     uint64_t up = time_us_64() / 1000000ull;
     const char *ns;
     char ipstr[20] = "";
@@ -509,7 +549,14 @@ void status_extra(void *, char *out, size_t cap) {
     snprintf(out, cap,
              "build %u %s %s  up %llus  rx %lu  band live %d  queued %d  "
              "drop p%lu/i%lu\n"
-             "net %s%s  tls %s  sent %u  failed %u  last http %u/0x%04x  ring %d",
+             "net %s%s  tls %s  sent %u  failed %u  last http %u/0x%04x  ring %d  "
+             "max rx gap %lu ms  max tdre-low %lu ms\n"
+             "ssc: st-rd %lu busy %lu streak %lu  wr %lu overrun %lu  rd %lu  "
+             "cmd %02x(x%lu) ctl %02x(x%lu) rst %lu  "
+             "apple waited: worst %lu ms, %lu stretches >=100ms\n"
+             "apple quiet gaps (no bytes, >=40ms): 40-90:%lu 90-130:%lu 130-300:%lu >300:%lu worst %lu ms\n"
+             "data bytes: %lu ctrl-G(07/87) %lu bit7-set %lu\n"
+             "sys: boot %s  heap free %lu min %lu",
              (unsigned)IW_BUILD_NUM, IW_BUILD_DATE, IW_BUILD_GIT,
              (unsigned long long)up, (unsigned long)g_rxBytes,
              g_band.liveRows(), g_band.pagesQueued(),
@@ -518,7 +565,18 @@ void status_extra(void *, char *out, size_t cap) {
              g_jobs.tls() ? "on" : "off",
              (unsigned)g_jobs.pagesSent(), (unsigned)g_jobs.pagesFailed(),
              (unsigned)g_jobs.lastStatus(), (unsigned)g_jobs.lastIppStatus(),
-             (int)g_jobs.ringPending());
+             (int)g_jobs.ringPending(), (unsigned long)g_maxPumpGapMs, (unsigned long)g_maxStallMs,
+             (unsigned long)bs.status_reads, (unsigned long)bs.tdre_low,
+             (unsigned long)bs.worst_streak, (unsigned long)bs.data_writes,
+             (unsigned long)bs.overruns, (unsigned long)bs.data_reads,
+             (unsigned)bs.cmd, (unsigned long)bs.cmd_writes, (unsigned)bs.ctl,
+             (unsigned long)bs.ctl_writes, (unsigned long)bs.resets,
+             (unsigned long)(bs.worst_busy_us / 1000), (unsigned long)bs.long_cnt,
+             (unsigned long)g_quietBin[0], (unsigned long)g_quietBin[1],
+             (unsigned long)g_quietBin[2], (unsigned long)g_quietBin[3],
+             (unsigned long)g_quietWorstMs, (unsigned long)bs.data_writes,
+             (unsigned long)bs.bell_bytes, (unsigned long)bs.high_bytes, g_bootReason,
+             (unsigned long)heap_free_now(), (unsigned long)g_minHeapFree);
 }
 
 iw_console g_console;
@@ -562,8 +620,12 @@ bool pump_apple_byte(uint8_t b) {
         g_printer->write(esc_tilde, 2);
         wrote = true;
     }
-    if (b == 0x1b) {
-        g_escSt = 1;  // might be ESC @ ... or the start of a trigger
+    if (b == 0x1b && g_printer->atGround()) {
+        /* Might be ESC @ ... or the start of a trigger.  Only between
+         * commands: inside ESC G/g/V/ESC & custom-glyph data a 0x1B byte
+         * followed by '~' 'S' is bitmap, not a command, and must reach the
+         * decoder untouched. */
+        g_escSt = 1;
         return wrote;
     }
     g_printer->write(&b, 1);
@@ -575,7 +637,7 @@ bool pump_apple_byte(uint8_t b) {
  * page.  Line ends use plain CR when the emulated autoLF DIP is on -- the
  * engine feeds the line itself -- and CR+LF otherwise. */
 void print_status_page() {
-    static char txt[480];
+    static char txt[2000];
     iw_console_status_text(&g_console, txt, sizeof txt);
     static const char cr[1] = {'\r'};
     static const char crlf[2] = {'\r', '\n'};
@@ -616,6 +678,151 @@ void print_status_page() {
     g_printer->finish();
     g_band.finish();
     g_printer->newPage();
+}
+
+/* Step 1 of the main loop, also run from blocking network waits (see
+ * wait_hook): Apple II bytes -> ImageWriter decoder.  Stops draining when
+ * the band ring fills: TDRE then clears in ser_status and the Apple II
+ * driver waits, which is the whole backpressure story.  g_burstRows
+ * (BandPaper::burstRowsFor) is the worst case one byte can add to the ring:
+ * a CR inks a line below the line feeds that preceded it.  Checked before
+ * every byte. */
+void pump_apple_fifo(int64_t now) {
+    /* Bytes already waiting when we get here, and a long gap since the
+     * last visit: the loop was blocked (connect, TLS, page encode) while
+     * the Apple II waited with TDRE low.  Reported by `status`. */
+    if (g_lastPumpUs && multicore_fifo_rvalid()) {
+        int64_t gap = now - g_lastPumpUs;
+        if (gap > 0 && (uint64_t)(gap / 1000) > g_maxPumpGapMs)
+            g_maxPumpGapMs = (uint32_t)(gap / 1000);
+        if (gap >= 250000)
+            g_trace.record('S', (int)(gap / 1000), 0);
+    }
+    {   /* The Apple II's own view: a long run of "transmitter busy" polls. */
+        board_stats_t bs;
+        board_stats(&bs);
+        if (bs.long_cnt != g_seenLongCnt) {
+            g_seenLongCnt = bs.long_cnt;
+            g_trace.record('W', (int)(bs.long_us / 1000), (int)bs.long_polls);
+        }
+    }
+    int got = 0;
+    bool inked = false;
+    while (got < 64 && multicore_fifo_rvalid() &&
+           !g_band.backpressured(g_burstRows)) {
+        uint8_t b = (uint8_t)multicore_fifo_pop_blocking();
+        inked |= pump_apple_byte(b);
+        g_rxBytes++;
+        got++;
+    }
+    /* How long the Apple II saw TDRE low (FIFO full, nothing popped). */
+    if (got) {
+        if (g_noPopSinceUs) {
+            int64_t dur = (now - g_noPopSinceUs) / 1000;
+            if (dur >= 250)
+                g_trace.record('B', (int)dur, 0);
+            if ((uint64_t)dur > g_maxStallMs)
+                g_maxStallMs = (uint32_t)dur;
+            g_noPopSinceUs = 0;
+        }
+    } else if (multicore_fifo_rvalid() && !g_noPopSinceUs) {
+        g_noPopSinceUs = now;
+    }
+    if (got) {
+        if (g_lastByteUs && !g_noPopSinceUs) {
+            int64_t q = (now - g_lastByteUs) / 1000;
+            if (q >= 40) {
+                g_trace.record('I', (int)q, 0);
+                g_quietBin[q < 90 ? 0 : q < 130 ? 1 : q < 300 ? 2 : 3]++;
+                if ((uint32_t)q > g_quietWorstMs)
+                    g_quietWorstMs = (uint32_t)q;
+            }
+        }
+        g_lastByteUs = now;
+        g_lastRxUs = now;
+        if (inked)
+            g_rxActive = true;
+    } else if (multicore_fifo_rvalid()) {
+        /* Bytes are waiting but not being taken (ring backpressure, or
+         * the loop was blocked in a TLS connect): the Apple II is still
+         * sending, so this is not idleness.  Without this the 8 s idle
+         * timer fires mid-document and breaks the page early. */
+        g_lastRxUs = now;
+    }
+    g_lastPumpUs = now;
+}
+
+/* Run by the transport while a DNS lookup or TCP/TLS connect waits: a TLS
+ * handshake takes seconds, and the Apple II must not see the serial port
+ * frozen that long (graphics programs time out and beep).  The ring absorbs
+ * what the program sends meanwhile; backpressure still applies once full. */
+void wait_hook(void) {
+    static int64_t lastSample = 0;
+    int64_t t = (int64_t)time_us_64();
+    if (t - lastSample > 50000) {
+        lastSample = t;
+        sample_heap();
+    }
+    pump_apple_fifo(t);
+}
+
+void trace_event(void *, char tag, int a, int b) {
+    g_trace.record(tag, a, b);
+}
+
+void console_trace(void *, const char *arg) {
+    if (!strcmp(arg, "on")) {
+        g_trace.arm(true);
+        console_puts(nullptr, "trace: recording; print from the Apple II, then `trace dump`");
+    } else if (!strcmp(arg, "off")) {
+        g_trace.arm(false);
+        console_puts(nullptr, "trace: stopped (kept for dump)");
+    } else if (!strcmp(arg, "ssc")) {
+        board_stats_t bs;
+        board_stats(&bs);
+        char l[160];
+        int n = snprintf(l, sizeof l, "regs rd:");
+        for (int i = 0; i < 16; i++)
+            if (bs.reg_rd[i])
+                n += snprintf(l + n, sizeof l - n, " %X=%lu", i, (unsigned long)bs.reg_rd[i]);
+        n += snprintf(l + n, sizeof l - n, "  wr:");
+        for (int i = 0; i < 16; i++)
+            if (bs.reg_wr[i])
+                n += snprintf(l + n, sizeof l - n, " %X=%lu", i, (unsigned long)bs.reg_wr[i]);
+        console_puts(nullptr, l);
+        snprintf(l, sizeof l, "data bytes: %lu total, %lu with bit7 set, %lu are Ctrl-G (07/87)",
+                 (unsigned long)bs.data_writes, (unsigned long)bs.high_bytes,
+                 (unsigned long)bs.bell_bytes);
+        console_puts(nullptr, l);
+        /* ROM coverage: contiguous runs of fetched 8-byte blocks. */
+        auto runs = [&](const char *name, const uint8_t *seen, int nblk, unsigned base) {
+            char r[200];
+            int m = snprintf(r, sizeof r, "%s fetched:", name);
+            int i = 0;
+            while (i < nblk && m < (int)sizeof r - 24) {
+                if (!seen[i]) { i++; continue; }
+                int j = i;
+                while (j + 1 < nblk && seen[j + 1]) j++;
+                m += snprintf(r + m, sizeof r - m, " %04X-%04X", base + i * 8,
+                              base + j * 8 + 7);
+                i = j + 1;
+            }
+            console_puts(nullptr, r);
+        };
+        runs("Cn00 page", bs.sel_seen, 32, 0xC100);
+        runs("C800 space", bs.strb_seen, 256, 0xC800);
+    } else if (!strcmp(arg, "dump")) {
+        char hdr[160];
+        snprintf(hdr, sizeof hdr,
+                 "trace: %d events%s  (CR(af)=auto-LF armed, LF(pend)=LF closes a CR, "
+                 "feed=dots>y)",
+                 g_trace.count(), g_trace.overflowed() ? " (buffer full, tail lost)" : "");
+        console_puts(nullptr, hdr);
+        g_trace.dump([](const char *line) { console_puts(nullptr, line); });
+        console_trace(nullptr, "ssc");
+    } else {
+        console_puts(nullptr, "usage: trace on | off | dump | ssc");
+    }
 }
 
 /* ---------------- USB console line editor -------------------------------- */
@@ -731,6 +938,7 @@ bool net_write_all(iw_transport *t, const uint8_t *data, size_t len,
         if (time_reached(dl)) return false;
         sleep_ms(2);
         watchdog_update();
+        wait_hook();
     }
     return true;
 }
@@ -926,6 +1134,7 @@ void ipp_probe(iw_transport *t, bool tls, const char *host, uint16_t port,
         } else {
             sleep_ms(2);
             watchdog_update();
+            wait_hook();
         }
     }
     o->ms = (int)((time_us_64() - t0) / 1000);
@@ -951,7 +1160,7 @@ void probe_uri(char *out, size_t cap, bool tls, const char *host,
  * Canon firmware).  Detection costs one small plain request per boot or
  * URI change, so any printer -- not one specific model -- works with the
  * default `ipp ipp://host/...` setting; `ipp ipps://...` skips it. */
-void tls_autodetect(void) {
+void tls_autodetect(bool idle) {
     if (g_tlsProbed)
         return;
     if (g_jobs.tls()) { /* explicit ipps:// */
@@ -975,7 +1184,7 @@ void tls_autodetect(void) {
     ipp_probe(t, false, host, port, path, uri, &o);
     if (o.step != PS_REPLY) {
         /* Printer asleep/unreachable: don't re-probe on every loop pass. */
-        g_tlsProbeNext = make_timeout_time_ms(10000);
+        g_tlsProbeNext = make_timeout_time_ms(idle ? 60000 : 10000);
         iw_lwip_release(t);
         return;
     }
@@ -989,8 +1198,12 @@ void tls_autodetect(void) {
             printf("net: printer requires TLS (http 426); using ipps\r\n");
         } else {
             printf("net: printer requires TLS but the TLS connect failed "
-                   "(%d); try `test`\r\n",
+                   "(%d); retrying later (see `test`)\r\n",
                    (int)o2.connectErr);
+            /* Not "plain is fine": the printer may just be waking up.
+             * Probe again rather than printing plain into a 426. */
+            g_tlsProbed = false;
+            g_tlsProbeNext = make_timeout_time_ms(30000);
         }
     }
     iw_lwip_release(t);
@@ -1102,12 +1315,21 @@ int main() {
     stdio_set_translate_crlf(&stdio_usb, false);  // we emit \r\n ourselves
     watchdog_enable(2000, true);
 
+    if (watchdog_hw->scratch[0] == kRebootMagic) {
+        g_bootReason = "console reboot";
+        watchdog_hw->scratch[0] = 0;
+    } else if (watchdog_enable_caused_reboot()) {
+        g_bootReason = "WATCHDOG (crash or hang)";
+    }
+
     iw_cfg_load(iw_flash_store(), &g_cfg);
 
     g_net = iw_lwip_acquire();  // slot 0 for the job stream
 
     static ImageWriter printer(&g_band);
     g_printer = &printer;
+    printer.setTrace(trace_event, nullptr);
+    iw_lwip_set_wait_hook(wait_hook);
 
     /* Band ring sized for the configured page; slots shrink to fit RAM. */
     if (!reinit_dev(true))
@@ -1132,6 +1354,8 @@ int main() {
     con.scan_ctx = nullptr;
     con.join = console_join;
     con.join_ctx = nullptr;
+    con.trace = console_trace;
+    con.trace_ctx = nullptr;
 
     a2pico_init(board);
     /* a2pico2.c's radio detect leaves the ADC mux on GPIO29 (WL_CLK).
@@ -1150,6 +1374,7 @@ int main() {
 
     printf("\r\nIW-pico build %u  %s  %s\r\n", (unsigned)IW_BUILD_NUM,
            IW_BUILD_DATE, IW_BUILD_GIT);
+    printf("boot reason: %s\r\n", g_bootReason);
     printf("Apple II ImageWriter -> IPP (PWG). Type `help` on the USB console.\r\n");
     printf("band: %dx%dpx @%udpi %s, ring %d slots\r\n", g_band.widthPx(),
            g_band.heightPx(), g_band.dpi(), g_band.planes() > 1 ? "color" : "mono",
@@ -1166,32 +1391,8 @@ int main() {
         watchdog_update();
         int64_t now = time_us_64();
 
-        /* 1. Apple II bytes -> ImageWriter decoder.  Stop draining when the
-         * band ring fills: TDRE then clears in ser_status and the Apple II
-         * driver waits, which is the whole backpressure story.
-         * g_burstRows (BandPaper::burstRowsFor) is the worst case one byte
-         * can add to the ring: a CR inks a line below the line feeds that
-         * preceded it.  Checked before every byte. */
-        int got = 0;
-        bool inked = false;
-        while (got < 64 && multicore_fifo_rvalid() &&
-               !g_band.backpressured(g_burstRows)) {
-            uint8_t b = (uint8_t)multicore_fifo_pop_blocking();
-            inked |= pump_apple_byte(b);
-            g_rxBytes++;
-            got++;
-        }
-        if (got) {
-            g_lastRxUs = now;
-            if (inked)
-                g_rxActive = true;
-        } else if (multicore_fifo_rvalid()) {
-            /* Bytes are waiting but not being taken (ring backpressure, or
-             * the loop was blocked in a TLS connect): the Apple II is still
-             * sending, so this is not idleness.  Without this the 8 s idle
-             * timer fires mid-document and breaks the page early. */
-            g_lastRxUs = now;
-        }
+        /* 1. Apple II bytes -> ImageWriter decoder (see pump_apple_fifo). */
+        pump_apple_fifo(now);
         if (g_statusPageReq) {  // ESC ~ S from the Apple II
             g_statusPageReq = false;
             print_status_page();
@@ -1232,8 +1433,12 @@ int main() {
         if ((g_band.streamActive() || g_band.streamable()) &&
             iw_lwip_net_ready()) {
             if (!g_band.streamActive())
-                tls_autodetect(); /* before a page's first byte, not mid-page */
+                tls_autodetect(false); /* before a page's first byte, not mid-page */
             g_jobs.page(&g_band, g_geom);
+        } else if (!g_tlsProbed && !g_rxActive && iw_lwip_net_ready()) {
+            /* Idle: learn whether the printer wants TLS now, so the first
+             * byte of a print does not pay for the probe. */
+            tls_autodetect(true);
         }
 
         /* 5. Console + Apple II reset watch. */
@@ -1244,6 +1449,7 @@ int main() {
         if (now - last_us >= 1000000) {
             last_us = now;
             net_tick();
+            sample_heap();
         }
     }
 }

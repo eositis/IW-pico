@@ -56,3 +56,8 @@ add_test(NAME band_backpressure COMMAND band_backpressure_test)
 add_executable(newpage_test newpage_test.cpp)
 target_link_libraries(newpage_test PRIVATE iwcore)
 add_test(NAME newpage COMMAND newpage_test)
+
+# Graphics band spacing, atGround(), TraceLog.
+add_executable(graphics_trace_test graphics_trace_test.cpp)
+target_link_libraries(graphics_trace_test PRIVATE iwcore)
+add_test(NAME graphics_trace COMMAND graphics_trace_test)

@@ -8,10 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define OUT_CAP 320
+#define OUT_CAP 1024
 
 static void say(iw_console *c, const char *fmt, ...) {
-    char buf[OUT_CAP];
+    static char buf[OUT_CAP];  /* static: core 0 stack is only 2 KB */
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
@@ -162,7 +162,7 @@ size_t iw_console_status_text(iw_console *c, char *out, size_t cap) {
     if ((size_t)n >= cap)
         n = (int)cap - 1;
     if (c->status_extra) {
-        char extra[OUT_CAP];
+        static char extra[OUT_CAP];
         extra[0] = '\0';
         c->status_extra(c->status_ctx, extra, sizeof extra);
         if (extra[0]) {
@@ -177,7 +177,7 @@ size_t iw_console_status_text(iw_console *c, char *out, size_t cap) {
 }
 
 static void show_status(iw_console *c) {
-    char buf[2 * OUT_CAP];
+    static char buf[2 * OUT_CAP];
     iw_console_status_text(c, buf, sizeof buf);
     c->puts_msg(c->print_ctx, buf);
 }
@@ -196,7 +196,7 @@ bool iw_console_exec(iw_console *c, const char *line) {
         say(c,
             "cmds: help status ssid password country ipp net page dpi color\n"
             "      pwgcolor autolf idle rollback factory reboot test scan\n"
-            "      join sample");
+            "      join sample trace");
         say(c, "apple ii: PRINT CHR$(27);\"~S\" prints a status sheet");
         return false;
     }
@@ -414,6 +414,16 @@ bool iw_console_exec(iw_console *c, const char *line) {
         bool ok = fn(fnctx, out, sizeof out);
         if (out[0]) say(c, "%s", out);
         else say(c, ok ? "ok" : "failed");
+        return false;
+    }
+    if (word("trace")) {
+        if (!c->trace) {
+            say(c, "trace: not available in this build");
+            return false;
+        }
+        char arg[16];
+        rest_arg(rest, arg, sizeof arg);
+        c->trace(c->trace_ctx, arg);
         return false;
     }
     if (word("scan")) {

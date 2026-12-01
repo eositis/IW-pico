@@ -24,6 +24,8 @@
  *   test | sample            (reserved for M4/M5 hooks)
  *   scan                     list nearby 2.4 GHz networks (wifi hook)
  *   join <n>                 anchor-join scan result n (wifi hook)
+ *   trace on | off | dump | ssc  record/show what the Apple II program sends
+ *                            (decoded commands, not raw bytes; trace hook)
  */
 #ifndef IW_CONSOLE_H
 #define IW_CONSOLE_H
@@ -77,6 +79,11 @@ typedef struct iw_console {
      * empty -> usage). */
     bool (*join)(void *ctx, const char *arg, char *out, size_t cap);
     void *join_ctx;
+    /* `trace on|off|dump`: arg is the typed word (may be empty).  The hook
+     * prints its own multi-line output; NULL (host builds) reports "not
+     * available". */
+    void (*trace)(void *ctx, const char *arg);
+    void *trace_ctx;
 } iw_console;
 
 /* Runs one line (no trailing newline). Returns true when a configuration

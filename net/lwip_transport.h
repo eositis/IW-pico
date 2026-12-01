@@ -35,6 +35,13 @@ void iw_lwip_release(iw_transport *t);
  * avoid pointless connect attempts with no association at all. */
 int iw_lwip_net_ready(void);
 
+/* Optional callback run (outside the lwIP lock, never nested) every few
+ * milliseconds while a DNS lookup or TCP/TLS connect is waiting.  The main
+ * loop uses it to keep draining the Apple II so a multi-second TLS
+ * handshake does not stall the serial port long enough for the host
+ * program to time out.  NULL clears it. */
+void iw_lwip_set_wait_hook(void (*fn)(void));
+
 /* Close any connection held by any slot, in-use or not.  Call before
  * cyw43_arch_deinit() so no pcbs survive the netif's death. */
 void iw_lwip_close_all(void);

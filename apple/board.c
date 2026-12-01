@@ -25,6 +25,7 @@ SOFTWARE.
 */
 
 #include <pico/multicore.h>
+#include <pico/time.h>
 
 #include <a2pico.h>
 
@@ -37,6 +38,15 @@ static volatile bool active;
 static volatile uint32_t ser_command;
 static volatile uint32_t ser_control;
 
+static volatile board_stats_t stats;
+static volatile uint32_t busy_streak;
+static volatile uint32_t busy_start_us;
+
+void board_stats(board_stats_t *out) {
+    for (unsigned i = 0; i < sizeof *out / sizeof(uint32_t); i++)
+        ((uint32_t *)out)[i] = ((volatile uint32_t *)&stats)[i];
+}
+
 static const uint8_t __not_in_flash("bits") bits[] = {
     0b11111111,
     0b01111111,
@@ -48,6 +58,7 @@ static volatile uint8_t mask = bits[0b00];
 static void __time_critical_func(reset)(bool asserted) {
     if (asserted) {
         active = false;
+        stats.resets++;
 
         multicore_fifo_drain();
         ser_command = 0b00000000;
@@ -71,20 +82,53 @@ static void __time_critical_func(ser_dipsw2_get)(void) {
                         //  0       <zero>
                         //   0      no delay
                         //    0     <zero>
-                        //     11   40 cols
+                        //     00   not "40 cols": see below
                         //       1  auto-lf
-                        //        0 cts line (not dipsw2)   
-    a2pico_putdata(0b01110000);
+                        //        0 cts line (not dipsw2)
+    // Bits 3..2 (read inverted, like every DIP bit here) were 11 = "40
+    // cols".  The SSC ROM treats that setting as "echo every output
+    // character to the Apple II screen": it calls the monitor's COUT with
+    // each byte.  A program printing graphics through the card's BASIC
+    // output entry (BeagleWrite does) then has its 0x07 bytes ring the
+    // bell -- hundreds per page -- and every other byte scribbles on the
+    // text screen.  Any other width setting turns the echo off; the bytes
+    // sent to the printer and the line-width handling are unchanged
+    // (verified by running the ROM in a 6502 emulator with these values).
+    a2pico_putdata(0b01111100);
 }
 
 static void __time_critical_func(ser_data_get)(void) {
+    stats.data_reads++;
     a2pico_putdata(sio_hw->fifo_rd & mask);
 }
 
 static void __time_critical_func(ser_status_get)(void) {
     // SIO_FIFO_ST_VLD_BITS _u(0x00000001)
     // SIO_FIFO_ST_RDY_BITS _u(0x00000002)
-    a2pico_putdata((sio_hw->fifo_st & 3) << 3);
+    uint32_t st = sio_hw->fifo_st;
+    stats.status_reads++;
+    if (!(st & 2)) {  // RDY clear: TDRE low, the Apple II must wait
+        stats.tdre_low++;
+        uint32_t n = ++busy_streak;
+        if (n == 1)
+            busy_start_us = time_us_32();
+        if (n > stats.worst_streak)
+            stats.worst_streak = n;
+    } else {
+        uint32_t n = busy_streak;
+        if (n) {
+            uint32_t us = time_us_32() - busy_start_us;
+            if (us > stats.worst_busy_us)
+                stats.worst_busy_us = us;
+            if (us >= 100000) {
+                stats.long_us = us;
+                stats.long_polls = n;
+                stats.long_cnt++;
+            }
+        }
+        busy_streak = 0;
+    }
+    a2pico_putdata((st & 3) << 3);
 }
 
 static void __time_critical_func(ser_command_get)(void) {
@@ -106,6 +150,13 @@ static void __time_critical_func(nop_put)(uint32_t data) {
 }
 
 static void __time_critical_func(ser_data_put)(uint32_t data) {
+    stats.data_writes++;
+    if ((data & 0x7F) == 0x07)
+        stats.bell_bytes++;
+    if (data & 0x80)
+        stats.high_bytes++;
+    if (!(sio_hw->fifo_st & 2))
+        stats.overruns++;  // FIFO full: this byte is lost
     sio_hw->fifo_wr = data & mask;
 }
 
@@ -115,10 +166,14 @@ static void __time_critical_func(ser_reset_put)(uint32_t data) {
 
 static void __time_critical_func(ser_command_put)(uint32_t data) {
     ser_command = data;
+    stats.cmd = data;
+    stats.cmd_writes++;
 }
 
 static void __time_critical_func(ser_control_put)(uint32_t data) {
     ser_control = data;
+    stats.ctl = data;
+    stats.ctl_writes++;
     mask = bits[(data >> 5) & 0b11];
 }
 
@@ -141,15 +196,19 @@ void __time_critical_func(board)(void) {
 
         if (read) {
             if (!io) {  // DEVSEL
+                stats.reg_rd[addr & 0xF]++;
                 devsel_get[addr & 0xF]();
             } else if (!strb) {  // IOSEL
                 a2pico_putdata(firmware[addr | 0x0700]);
+                stats.sel_seen[(addr & 0xFF) >> 3] = 1;
             } else if (active && (addr != 0x0FFF)) {  // IOSTRB
                 a2pico_putdata(firmware[addr & 0x07FF]);
+                stats.strb_seen[(addr & 0x7FF) >> 3] = 1;
             }
         } else {
             uint32_t data = a2pico_getdata();
             if (!io) {  // DEVSEL
+                stats.reg_wr[addr & 0xF]++;
                 devsel_put[addr & 0xF](data);
             }
         }

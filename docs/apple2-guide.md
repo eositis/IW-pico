@@ -175,7 +175,7 @@ colors (e.g. software that emits `ESC K 1..4`).
 
 ```
 help status ssid password country ipp net page dpi color
-     pwgcolor autolf idle rollback factory reboot test scan join sample
+     pwgcolor autolf idle rollback factory reboot test scan join sample trace
 ```
 
 | Command | Effect |
@@ -197,6 +197,7 @@ help status ssid password country ipp net page dpi color
 | `test` | IPP probe against the configured printer, HTTP status + ms |
 | `sample` | queue a canned self-test page through the pipeline |
 | `scan` | active 2.4 GHz survey: name, channel, RSSI, open/secured per AP (pauses the join for a few seconds, then rejoins) |
+| `trace on` / `off` / `dump` | record what the Apple II program sends as decoded commands (ESC T16, graphics blocks, CR/LF, feeds) and print them; for diagnosing programs that print wrongly |
 | `join <n>` | anchor-join the n-th network from the last `scan` (explicit bssid+channel, skipping the driver's internal select) |
 
 Invalid input is rejected with a `usage:`/`invalid:` message and is

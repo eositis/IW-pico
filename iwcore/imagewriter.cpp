@@ -64,6 +64,7 @@ void ImageWriter::finish() {
 void ImageWriter::newPage() {
     flushLine();
     pendingCR_ = false;
+    crlfSeen_ = false;
     y_ = 0;
     x_ = left_;
 }
@@ -212,6 +213,7 @@ void ImageWriter::ground(uint8_t ch) {
 }
 
 void ImageWriter::handleEsc(uint8_t ch) {
+    tr('e', ch);
     switch (ch) {
     case 'n': pitch_ = 0; proportional_ = false; break;
     case 'N': pitch_ = 1; proportional_ = false; break;
@@ -344,6 +346,7 @@ void ImageWriter::handleEsc(uint8_t ch) {
         y_ = 0;
         lastAdvance_ = 0;
         pendingCR_ = false;
+        crlfSeen_ = false;
         deselected_ = false;
         tabs_.clear();
         colorMask_ = 1u << 3;
@@ -355,6 +358,7 @@ void ImageWriter::handleEsc(uint8_t ch) {
 }
 
 void ImageWriter::paramByte(uint8_t ch) {
+    tr('P', paramCmd_, ch);
     switch (paramCmd_) {
     case 'K': {
         int n = -1;
@@ -417,6 +421,7 @@ void ImageWriter::numberByte(uint8_t ch) {
 
 void ImageWriter::dispatchNumber() {
     int n = numAcc_;
+    tr('N', numCmd_, n);
     switch (numCmd_) {
     case 'T':
         lineHeight_ = n * (kDpi / 144);
@@ -464,6 +469,7 @@ void ImageWriter::imgCountByte(uint8_t ch) {
     if (d >= 0) gfxAcc_ = gfxAcc_ * 10 + d;
     if (--gfxLeft_ <= 0) {
         imgLeft_ = gfxAcc_ * gfxMul_;
+        tr('G', gfxAcc_, gfxMul_);
         state_ = imgLeft_ > 0 ? State::ImgData : State::Ground;
     }
 }
@@ -516,6 +522,7 @@ void ImageWriter::switchByte(uint8_t raw) {
 }
 
 void ImageWriter::applySwitches() {
+    crlfSeen_ = false;
     autoLF_ = (swA_ & 0x80) != 0;
     crBeforeLF_ = (swA_ & 0x40) != 0;
     selectEnabled_ = (swA_ & 0x10) == 0;
@@ -590,6 +597,8 @@ int ImageWriter::charAdvance() const {
 
 void ImageWriter::emitChar(unsigned code) {
     releasePendingFeed();
+    trimLine();
+    tr('t', static_cast<int>(code));
 
     if (pendingDots_) {
         x_ += pendingDots_ * gfxDotW();
@@ -723,6 +732,7 @@ void ImageWriter::strokeGlyph(const uint32_t *cols, int n, int rows, int hDpi, i
 
 void ImageWriter::graphicsColumn(uint8_t bits, int dotW) {
     releasePendingFeed();
+    trimLine();
     int rowH = divRound(kDpi, 72);
     for (int r = 0; r < 8; ++r) {
         if ((bits >> r) & 1u)
@@ -734,6 +744,7 @@ void ImageWriter::graphicsColumn(uint8_t bits, int dotW) {
 
 void ImageWriter::feed(int dots) {
     flushLine();
+    struct Done { ImageWriter *w; int d; ~Done() { w->tr('f', d, w->y_); } } done{this, dots};
     if (dots >= 0) {
         y_ += dots;
         while (y_ >= formH_) {
@@ -755,14 +766,16 @@ void ImageWriter::releasePendingFeed() {
 void ImageWriter::carriageReturn() {
     flushLine();
     x_ = left_;
-    if (autoLF_) pendingCR_ = true;
-    else pendingCR_ = false;
+    pendingCR_ = autoLF_ && !crlfSeen_;
+    tr('c', pendingCR_ ? 1 : 0, y_);
 }
 
 void ImageWriter::lineFeed() {
     flushLine();
+    tr('l', pendingCR_ ? 1 : 0, y_);
     if (pendingCR_) {
         pendingCR_ = false;
+        crlfSeen_ = true;
         feed(feedDir_ * lineHeight_);
         return;
     }
@@ -772,6 +785,7 @@ void ImageWriter::lineFeed() {
 
 void ImageWriter::formFeed() {
     flushLine();
+    tr('p', 0, y_);
     pendingCR_ = false;
     paper_->formFeed();
     y_ = 0;

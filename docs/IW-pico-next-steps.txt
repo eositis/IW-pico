@@ -1,0 +1,20 @@
+Prepare an execution plan for my self hosted AI to execute
+1) update documentation to match current implementation
+2) IPP improvements
+	a. given a static printer IP, auto discover IPP queue. most users will not know how to do this on their own
+	b. add a printer auto-discovery protocol, e.g. query the net for available IPP printers
+3) network stack, add DNS support. support connecting to printers via DNS
+4) Phone-home feature
+	a. Users may run into printer compatibility issues. Add an option where IW-pico can collect config data from the target printer, as well as debug and scc data, and submit it to me for analysis and relevant firmware upgrades, as needed. user should provide contact email.
+	b. a linux/macos compatible application running on standard https to receive and catalog diagnostic data from end users.
+	c. longer term goal to make this a 'driver' portal, where IW-pico can retrieve updated configs for various printers, possibly an interactive submit/analyze/respond/test cycle for resolving config issues. Do not build this yet, but lay the groundwork for this in the future.
+5) Integrated control panel accessible from the Apple II
+	a. initial page shows current configuration and status info. propose a layout. assume only 40 columns and 24 rows available. text mode. monospaced. Propose a layout, and lets discuss.
+	b. Actions menu
+		1. Network setup (WiFi setup, static/dhcp IP)
+		2. printer setup (ip, resolution/auto, color/mono, select from discovered printers, other?)
+		3. diagnostics info (debug on/off/dump/ssc, printer IPP dump, submit diagnostic request)
+6) Do we have enough space on the card to also emulate an SSC in serial mode with AT command support for initiating telnet and ssh connections to remote hosts? If yes, plan out how to integrate https://github.com/bozimmerman/Zimodem
+	a. add a control panel menu option to switch from printer mode to modem mode
+	b. add ssh client support
+	

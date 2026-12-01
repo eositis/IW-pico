@@ -96,11 +96,13 @@ closes idle connections).
 WPA3-SAE, then WPA/WPA2 mixed, and stays with whichever suite
 associates. USB power is enough — the card does not have to be in the
 Apple II to join. `country` must match your legal WLAN domain.
-**Hostnames are accepted** in the IPP URI — `ipp://printer.local:631/
-ipp/print` works. With DHCP the card uses the DNS server your router
-hands out; with a static IP config it uses the **gateway as its DNS
-server**, so hostnames only resolve if your gateway does DNS — an IP
-address always works.
+**Hostnames are accepted** in the IPP URI — `ipp://office-printer:631/
+ipp/print` works whenever something can resolve the name. With DHCP the
+card uses the DNS server your router hands out; with a static IP config
+the **gateway** is the default. If your gateway is not a resolver, name
+one with `net dns <ipv4>` (say `net dns 8.8.8.8`, or your LAN's
+resolver) — it is stored and re-applied on every link-up, and
+`net dns clear` restores the default. An IP address always works.
 
 **If joining fails**, the console names the reason (and `scan` lists
 what the radio actually hears): `ssid not found` → 5 GHz-only or
@@ -119,8 +121,11 @@ join straight at that AP's bssid+channel.
 
 ```
 net static 192.168.1.200 192.168.1.1 255.255.255.0
+net dns 192.168.1.10
 ```
-(`net dhcp` switches back; bare `net` shows the current setting.)
+(`net dhcp` switches back; bare `net` shows the current setting, with
+`dns (gateway)` or `dns <ipv4>` for the resolver. The second line is
+optional — only needed when the gateway does not resolve names.)
 
 ## 3. Connect the Apple II
 
@@ -203,6 +208,7 @@ help status ssid password country ipp net page dpi color
 | `country XX` | 2-letter ISO WLAN country code |
 | `ipp <uri>` | printer URI, `ipp://host[:port][/path]` |
 | `net` / `net dhcp` / `net static ip gw mask` | IP configuration |
+| `net dns <ipv4>` / `net dns clear` | DNS resolver override (default: DHCP server, gateway when static) |
 | `page letter` / `page a4` | page size |
 | `dpi <n>` | render density: 72–1440 (default 300, the network-printer standard) |
 | `color mono` / `color color` | ribbon color tracking |
@@ -267,10 +273,13 @@ boots, rejoins the network and prints. `factory` erases the journal;
 defaults: Letter, 300 dpi, mono, auto, auto-LF on, 8 s idle, DHCP,
 country US.
 
-Stored settings are versioned. Old (v1) records are read and upgraded
-on the fly: the only value that changes is the old 240 dpi default,
-which becomes 300; Wi-Fi credentials, the IPP URI and every deliberate
-choice survive. The next `save` rewrites the record as v2.
+Stored settings are versioned. Old (v1 and v2) records are read and
+upgraded on the fly: fields a record predates — like the v3 DNS
+resolver — come up as their default (DHCP/gateway), and the only value
+that is actively rewritten is the v1-era 240 dpi default, which becomes
+300 (a v2-era 240 was a deliberate console choice and stays). Wi-Fi
+credentials, the IPP URI and every other deliberate choice survive. The
+next `save` rewrites the record as v3.
 
 ## 7. Tuning
 

@@ -5,13 +5,14 @@
 /* ---- record layout ----------------------------------------------------- */
 
 #define MAGIC 0x43505749u /* 'I','W','P','C' little-endian */
-#define VER 2  /* v2: 300 dpi became the default; v1 records are still
-                * readable and migrate once on load (see iw_cfg_load). */
+#define VER 3  /* v3: added the manual DNS resolver.  v1 records migrate
+                * once on load (240 -> 300 dpi, see iw_cfg_load); v1 and
+                * v2 simply lack the field and load it as 0. */
 #define VER_MIN 1
 #define REC_HDR 12  /* magic, ver:len, seq */
 /* CRC trails the payload; the program length is padded to one flash page
  * (256 B) because the bootrom programs in page units. */
-#define CRC_OFF (REC_HDR + P_LEN)
+#define CRC_OFF (REC_HDR + P_LEN) /* position in a current-version record */
 #define REC_BYTES (CRC_OFF + 4)
 #define REC_SIZE 512
 /* Placed below the last two 4 KiB sectors: a2pico itself keeps its Wi-Fi
@@ -36,7 +37,9 @@
 #define P_AUTOLF 246
 #define P_IDLE 247
 #define P_ROLLBACK 249
-#define P_LEN 251
+#define P_DNS 251     /* v3; v1/v2 records end at 251 and load dns as 0 */
+#define P_LEN_V2 251  /* payload length written by v1/v2 firmware */
+#define P_LEN 255
 
 /* ---- little-endian helpers --------------------------------------------- */
 
@@ -101,10 +104,11 @@ static void serialize(const iw_cfg *c, uint8_t *pl) {
     pl[P_AUTOLF] = c->auto_lf;
     p16(pl + P_IDLE, c->idle_flush_s);
     p16(pl + P_ROLLBACK, c->rollback_rows);
+    p32(pl + P_DNS, c->dns);
 }
 
 static bool deserialize(const uint8_t *pl, uint16_t len, iw_cfg *c) {
-    if (len != P_LEN)
+    if (len != P_LEN && len != P_LEN_V2)  /* v1/v2 payload: no dns field */
         return false;
     iw_cfg_default(c);
     getStr(c->ssid, pl + P_SSID, 33);
@@ -121,6 +125,7 @@ static bool deserialize(const uint8_t *pl, uint16_t len, iw_cfg *c) {
     c->auto_lf = pl[P_AUTOLF];
     c->idle_flush_s = g16(pl + P_IDLE);
     c->rollback_rows = g16(pl + P_ROLLBACK);
+    c->dns = len == P_LEN ? g32(pl + P_DNS) : 0;
     /* sanity: reject nonsense values rather than propagate them */
     if (c->page_size > 1 || c->color_mode > 1 || c->pwg_color > 2)
         return false;
@@ -151,7 +156,7 @@ bool iw_cfg_eq(const iw_cfg *a, const iw_cfg *b) {
            a->dpi == b->dpi && a->color_mode == b->color_mode &&
            a->pwg_color == b->pwg_color && a->auto_lf == b->auto_lf &&
            a->idle_flush_s == b->idle_flush_s &&
-           a->rollback_rows == b->rollback_rows;
+           a->rollback_rows == b->rollback_rows && a->dns == b->dns;
 }
 
 /* ---- sector scan -------------------------------------------------------- */
@@ -175,9 +180,12 @@ static bool readSector(const iw_flash_if *f, uint32_t base, Rec *out) {
     if (ver < VER_MIN || ver > VER)
         return false;
     uint16_t len = g16(buf + 6);
-    if (len > P_LEN)
+    /* v1/v2 records (len 251) and v3 records (len 255) both load; the CRC
+     * sits right behind the payload the record itself declares. */
+    if (len != P_LEN && len != P_LEN_V2)
         return false;
-    if (crc32(buf, CRC_OFF) != g32(buf + CRC_OFF))
+    uint16_t cpos = (uint16_t)(REC_HDR + len);
+    if (crc32(buf, cpos) != g32(buf + cpos))
         return false;
     out->valid = true;
     out->seq = g32(buf + 8);
@@ -208,13 +216,15 @@ bool iw_cfg_load(const iw_flash_if *f, iw_cfg *c) {
         return false;
     if (!deserialize(best->payload, best->len, c))
         return false;
-    if (best->ver < VER) {
+    if (best->ver < 2) {
         /* v1 firmware persisted the old 240 dpi default. 300 dpi is the
          * de-facto standard now (and the value real IPP endpoints accept
          * for full-letter PWG pages), so the legacy default reads as
          * "never configured" and becomes 300.  A dpi the user actually
          * set on v1 is not 240 and carries over untouched -- as do SSID,
-         * keys and the IPP URI.  The next save rewrites the v2 record. */
+         * keys and the IPP URI.  v2-era 240 dpi was already a deliberate
+         * console choice, so it survives verbatim.  The next save
+         * rewrites the record in the current version. */
         if (c->dpi == 240)
             c->dpi = 300;
     }

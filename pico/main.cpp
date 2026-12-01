@@ -246,9 +246,9 @@ bool net_start(void) {
     return true;
 }
 
-/* Replace the driver's DHCP addressing with cfg.ip/gw/netmask (DNS
- * resolver = gateway, the usual home-office forwarder).  Idempotent;
- * false while netif_default has not materialized yet. */
+/* Replace the driver's DHCP addressing with cfg.ip/gw/netmask.
+ * Idempotent; false while netif_default has not materialized yet.
+ * The resolver is handled separately by net_apply_dns(). */
 bool net_apply_static(void) {
     bool done = false;
     cyw43_arch_lwip_begin();
@@ -263,14 +263,30 @@ bool net_apply_static(void) {
         netif_set_down(n);
         netif_set_addr(n, &ip, &mk, &gw);
         netif_set_up(n);
-        ip_addr_t dns;
-        IP_ADDR4(&dns, (g_cfg.gw >> 24) & 255, (g_cfg.gw >> 16) & 255,
-                 (g_cfg.gw >> 8) & 255, g_cfg.gw & 255);
-        dns_setserver(0, &dns);
         done = true;
     }
     cyw43_arch_lwip_end();
     return done;
+}
+
+/* Pin lwIP's first DNS server to the operator's choice, called on every
+ * network tick once the link is up:
+ *   cfg.dns set   -> that resolver wins, re-asserted every second so a
+ *                    DHCP renew cannot quietly replace it mid-job;
+ *   cfg.dns unset -> the DHCP lease's resolver stands while dhcp, and a
+ *                    static address falls back to the gateway (the usual
+ *                    home-office forwarder).  0 means "not ours to set",
+ *                    so we never clobber what DHCP installed. */
+void net_apply_dns(void) {
+    uint32_t want = g_cfg.dns ? g_cfg.dns : (g_cfg.ip ? g_cfg.gw : 0);
+    if (!want)
+        return;
+    ip_addr_t a;
+    IP_ADDR4(&a, (want >> 24) & 255, (want >> 16) & 255, (want >> 8) & 255,
+             want & 255);
+    cyw43_arch_lwip_begin();
+    dns_setserver(0, &a);
+    cyw43_arch_lwip_end();
 }
 
 void net_down_msg(const char *why) {
@@ -369,6 +385,7 @@ void net_tick(void) {
         if (g_cfg.ip) {
             if (net_apply_static()) g_staticApplied = true;
         }
+        net_apply_dns();  /* static: gateway fallback; set: operator choice */
         if (iw_lwip_net_ready()) {
             g_netState = NET_UP;
             const ip4_addr_t *a = netif_ip4_addr(netif_default);
@@ -381,6 +398,10 @@ void net_tick(void) {
         }
         break;
     case NET_UP:
+        /* Re-assert after the DHCP daemon is done (a renew overwrites
+         * dns_servers[0] with the leased resolver) and pick up a
+         * `net dns <ipv4>` typed while the link was already up. */
+        net_apply_dns();
         if (ls != CYW43_LINK_UP || !iw_lwip_net_ready())
             net_down_msg("link lost");
         break;

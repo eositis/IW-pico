@@ -63,7 +63,7 @@ static bool sameCfg(const iw_cfg &a, const iw_cfg &b) {
            a.page_size == b.page_size && a.dpi == b.dpi &&
            a.color_mode == b.color_mode && a.pwg_color == b.pwg_color &&
            a.auto_lf == b.auto_lf && a.idle_flush_s == b.idle_flush_s &&
-           a.rollback_rows == b.rollback_rows;
+           a.rollback_rows == b.rollback_rows && a.dns == b.dns;
 }
 
 static bool hasMagic(const MockFlash &m, uint32_t sec) {
@@ -74,8 +74,9 @@ static bool hasMagic(const MockFlash &m, uint32_t sec) {
 
 /* crc32 copy from cfg/cfg.c so a test can rewrite a stored record as if
  * an older firmware had written it (the version field is covered by the
- * checksum).  Record layout: magic(4) ver(2) len(2) seq(4) payload(251)
- * crc(4); crc covers bytes [0, 12 + 251) == REC_HDR + P_LEN in cfg.c. */
+ * checksum).  Record layout: magic(4) ver(2) len(2) seq(4) payload(len)
+ * crc(4), crc trailing the payload: v1/v2 len 251 crc at 263; v3 len 255
+ * crc at 267. */
 static uint32_t crc32Of(const uint8_t *p, uint32_t n) {
     uint32_t c = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < n; i++) {
@@ -86,10 +87,15 @@ static uint32_t crc32Of(const uint8_t *p, uint32_t n) {
     return ~c;
 }
 
+/* Restamp a freshly saved record as a v1/v2-era one: version, payload
+ * length 251 (no dns field -- its bytes are overwritten by the CRC that
+ * v1/v2 firmware put right behind the payload). */
 static void rewriteVer(MockFlash &m, uint32_t sec, uint16_t ver) {
     uint8_t *r = m.mem.data() + sec;
     r[4] = (uint8_t)ver;
     r[5] = (uint8_t)(ver >> 8);
+    r[6] = 251;
+    r[7] = 0;
     uint32_t c = crc32Of(r, 12 + 251);
     r[263] = (uint8_t)c;
     r[264] = (uint8_t)(c >> 8);
@@ -126,6 +132,7 @@ int main() {
     w.auto_lf = 0;
     w.idle_flush_s = 15;
     w.rollback_rows = 352;
+    w.dns = 0;
     CHECK(iw_cfg_save(&f, &w));
     iw_cfg r;
     CHECK(iw_cfg_load(&f, &r));
@@ -234,6 +241,36 @@ int main() {
     iw_cfg m4;
     CHECK(!iw_cfg_load(&f, &m4));
     CHECK(m4.dpi == 300);
+
+    // 9. v3 dns field: round-trips in a v3 record; a restamped v2 record
+    //    (payload len 251) simply lacks the field and loads it as 0; a
+    //    deliberate 240 dpi chosen on v2 survives without migrating.
+    iw_cfg_factory(&f);
+    iw_cfg wd = d;
+    strcpy(wd.ssid, "DnsNet");
+    wd.dns = 0x08080808u;  // 8.8.8.8
+    CHECK(iw_cfg_save(&f, &wd));
+    uint32_t sdns = hasMagic(fl, SEC_A) ? SEC_A : SEC_B;
+    CHECK(fl.mem[sdns + 4] == 3 && fl.mem[sdns + 5] == 0);  // stamped v3
+    iw_cfg rdn;
+    CHECK(iw_cfg_load(&f, &rdn));
+    CHECK(rdn.dns == 0x08080808u);
+    CHECK(!strcmp(rdn.ssid, "DnsNet"));
+    rewriteVer(fl, sdns, 2);  // strip the field the way v2 stored records
+    iw_cfg rv2;
+    CHECK(iw_cfg_load(&f, &rv2));
+    CHECK(rv2.dns == 0);  // v2 records have no resolver of their own
+    CHECK(!strcmp(rv2.ssid, "DnsNet"));
+    iw_cfg_factory(&f);
+    iw_cfg v2dpi = d;
+    v2dpi.dpi = 240;  // a console choice on v2 firmware, not a v1 default
+    CHECK(iw_cfg_save(&f, &v2dpi));
+    uint32_t sv2 = hasMagic(fl, SEC_A) ? SEC_A : SEC_B;
+    rewriteVer(fl, sv2, 2);
+    iw_cfg rv3;
+    CHECK(iw_cfg_load(&f, &rv3));
+    CHECK(rv3.dpi == 240);
+    CHECK(rv3.dns == 0);
 
     printf(failures ? "cfg_test: %d FAILURES\n" : "cfg_test: OK (%d)\n",
            failures);

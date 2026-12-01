@@ -138,19 +138,25 @@ size_t iw_console_status_text(iw_console *c, char *out, size_t cap) {
         return 0;
     out[0] = '\0';
     const iw_cfg *g = c->cfg;
-    char ip[16], rb[16];
+    char ip[16], rb[16], dnsTail[24];
     fmt_ipv4(g->ip, ip, sizeof ip);
+    dnsTail[0] = '\0';
+    if (g->dns) {
+        char d[16];
+        fmt_ipv4(g->dns, d, sizeof d);
+        snprintf(dnsTail, sizeof dnsTail, " dns %s", d);
+    }
     if (g->rollback_rows)
         snprintf(rb, sizeof rb, "%u", (unsigned)g->rollback_rows);
     else
         snprintf(rb, sizeof rb, "auto");
     int n = snprintf(out, cap,
-             "ssid %s\npsk %s\ncountry %s\nnet %s%s%s\nipp %s\n"
+             "ssid %s\npsk %s\ncountry %s\nnet %s%s%s%s\nipp %s\n"
              "page %s  dpi %u  color %s  pwgcolor %s\n"
              "autolf %s  idle %us  rollback %s",
              g->ssid[0] ? g->ssid : "(unset)", g->psk[0] ? "set" : "(unset)",
              g->country, g->ip ? "static" : "dhcp", g->ip ? " " : "",
-             g->ip ? ip : "", g->ipp_uri[0] ? g->ipp_uri : "(unset)",
+             g->ip ? ip : "", dnsTail, g->ipp_uri[0] ? g->ipp_uri : "(unset)",
              g->page_size ? "a4" : "letter", (unsigned)g->dpi,
              g->color_mode ? "color" : "mono",
              g->pwg_color == 2   ? "srgb24"
@@ -273,12 +279,18 @@ bool iw_console_exec(iw_console *c, const char *line) {
         const char *r2;
         size_t n2 = token(rest, &r2);
         if (!n2) {
-            char ip[16], gw[16], mk[16];
+            char ip[16], gw[16], mk[16], dns[16];
             fmt_ipv4(c->cfg->ip, ip, sizeof ip);
             fmt_ipv4(c->cfg->gw, gw, sizeof gw);
             fmt_ipv4(c->cfg->netmask, mk, sizeof mk);
-            say(c, "net %s%s%s gw %s mask %s", c->cfg->ip ? "static" : "dhcp",
-                c->cfg->ip ? " " : "", c->cfg->ip ? ip : "", gw, mk);
+            if (c->cfg->dns)
+                fmt_ipv4(c->cfg->dns, dns, sizeof dns);
+            else
+                snprintf(dns, sizeof dns, "%s",
+                         c->cfg->ip ? "(gateway)" : "(dhcp)");
+            say(c, "net %s%s%s gw %s mask %s dns %s",
+                c->cfg->ip ? "static" : "dhcp", c->cfg->ip ? " " : "",
+                c->cfg->ip ? ip : "", gw, mk, dns);
             return false;
         }
         char mode[8];
@@ -304,7 +316,39 @@ bool iw_console_exec(iw_console *c, const char *line) {
             c->cfg->netmask = mk;
             return commit(c, &before, true);
         }
-        say(c, "usage: net dhcp | net static <ip> <gw> <mask>");
+        if (!strcmp(mode, "dns")) {
+            const char *r3;
+            size_t n3 = token(r2, &r3);
+            if (!n3) {  /* `net dns` alone: report */
+                char d[16];
+                if (c->cfg->dns)
+                    fmt_ipv4(c->cfg->dns, d, sizeof d);
+                else
+                    snprintf(d, sizeof d, "%s",
+                             c->cfg->ip ? "(gateway)" : "(dhcp)");
+                say(c, "net dns %s", d);
+                return false;
+            }
+            if (n3 == 5 && !memcmp(r2, "clear", 5)) {
+                if (*skip_spaces(r3)) {
+                    say(c, "usage: net dns <ipv4> | net dns clear");
+                    return false;
+                }
+                c->cfg->dns = 0;
+                return commit(c, &before, false);
+            }
+            uint32_t d;
+            if (!parse_ipv4(r2, n3, &d) || *skip_spaces(r3)) {
+                say(c, "usage: net dns <ipv4> | net dns clear");
+                return false;
+            }
+            c->cfg->dns = d;
+            /* No radio rejoin: the firmware re-applies the resolver from
+             * cfg on the network tick (net_apply_dns in main.cpp). */
+            return commit(c, &before, false);
+        }
+        say(c, "usage: net dhcp | net static <ip> <gw> <mask> |\n"
+               "       net dns <ipv4> | net dns clear");
         return false;
     }
     if (word("page")) {

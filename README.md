@@ -122,8 +122,10 @@ with the work it was built from.
    (queues a canned self-test page through the real print pipeline).
    If joining fails, the reason is printed; `scan` lists nearby 2.4 GHz
    networks so you can see what the radio actually hears. The URI host
-   may be an IP address or a hostname (`ipp://printer.local:631/
-   ipp/print`). If a program prints garbled output, `trace on`,
+   may be an IP address or a hostname (`ipp://office-printer:631/
+   ipp/print`); if hostnames don't resolve on your network — typically a
+   static IP whose gateway is not a DNS resolver — point the card at one
+   with `net dns <ipv4>`. If a program prints garbled output, `trace on`,
    reproduce it from the Apple II, then `trace dump` — it prints what
    the program actually sent plus live slot counters (`trace ssc` prints
    just the counters).
@@ -147,6 +149,7 @@ First-boot bench checklist: **[docs/hil-checklist.md](docs/hil-checklist.md)**.
 | Wi-Fi | off (SSID unset) | `ssid` / `password` |
 | Country | `US` | `country` |
 | IP | DHCP | `net dhcp` / `net static ip gw mask` |
+| DNS resolver | DHCP server (gateway when static) | `net dns <ipv4>` / `net dns clear` |
 | IPP URI | unset | `ipp ipp://host[:port][/path]` (port 631, path `/`; host = IP or hostname) |
 | Page | US Letter | `page letter \| a4` |
 | DPI | 300 (any value 72–1440; 300 is the network-printer standard) | `dpi` |

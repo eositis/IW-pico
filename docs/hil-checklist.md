@@ -158,8 +158,11 @@ net static 192.168.1.200 192.168.1.1 255.255.255.0
 ```
 
 - [ ] `net: associated; static ip` → `net up 192.168.1.200`; printing
-      works. Note: with static IP the gateway is used as DNS — prefer
-      IP literals in `ipp`.
+      works. Note: with static IP the gateway is the DNS default —
+      prefer IP literals in `ipp`, or name a real resolver below.
+- [ ] `net dns 8.8.8.8` (or the LAN resolver) → hostname URIs resolve
+      under static IP; bare `net` shows `dns 8.8.8.8`; `net dns clear`
+      → `dns (gateway)`; value survives reboot
 - [ ] `net dhcp` restores DHCP and printing still works
 
 ## 10. Fault injection

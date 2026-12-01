@@ -223,6 +223,35 @@ int main() {
     CHECK(h.exec("net dhcp"));
     CHECK(h.cfg.ip == 0 && h.cfg.gw == 0 && h.cfg.netmask == 0);
 
+    // 12b. manual DNS resolver: validated, stored without a radio rejoin,
+    //      shown in `net` and `status`; clear returns to the defaults
+    //      (DHCP lease resolver, gateway when the address is static).
+    h.clearFlags();
+    CHECK(!h.exec("net dns 8.8.8"));
+    CHECK(h.said("usage") && h.cfg.dns == 0);
+    CHECK(!h.exec("net dns 8.8.8.8 extra"));
+    CHECK(h.said("usage") && h.cfg.dns == 0);
+    CHECK(h.exec("net dns 8.8.8.8"));
+    CHECK(h.cfg.dns == 0x08080808u);
+    CHECK(h.fullFlags.size() == 1 && !h.fullFlags[0]);  // no full re-init
+    CHECK(iw_cfg_load(&h.f, &back) && back.dns == 0x08080808u);
+    h.exec("net dns");
+    CHECK(h.said("net dns 8.8.8.8"));
+    h.exec("status");
+    CHECK(h.said("net dhcp dns 8.8.8.8"));
+    h.exec("net");
+    CHECK(h.said("dns 8.8.8.8"));
+    CHECK(h.exec("net dns clear"));
+    CHECK(h.cfg.dns == 0);
+    h.exec("net");
+    CHECK(h.said("dns (dhcp)"));
+    CHECK(h.exec("net static 10.1.2.3 10.1.2.1 255.255.255.0"));
+    h.exec("net");
+    CHECK(h.said("dns (gateway)"));
+    h.exec("status");
+    CHECK(!h.said("net static 10.1.2.3 dns"));  // no tail when unset
+    CHECK(h.exec("net dhcp"));
+
     // 13. unknown verbs are reported, not remembered
     CHECK(!h.exec("frobnicate loudly"));
     CHECK(h.said("unknown command"));

@@ -9,7 +9,10 @@
  *   off 6   u16 payload length
  *   off 8   u32 sequence (monotonic, wrap-safe compare)
  *   off 12  payload
- *   off 263 u32 CRC-32 of bytes [0,263)  (program length padded to 512 B)
+ *   off 12+len  u32 CRC-32 of bytes [0, 12+len) -- the CRC trails the
+ *               payload, so v1/v2 records (len 251, CRC at 263) stay
+ *               readable while v3 records (len 255, CRC at 267) exist;
+ *               the program length is padded to 512 B.
  *
  * Hardware independent: the flash is reached through iw_flash_if so the
  * store is unit-testable on the host against a RAM mock with real NOR-bit
@@ -52,6 +55,7 @@ typedef struct iw_cfg {
     uint32_t ip;          /* static config; ip == 0 means DHCP          */
     uint32_t gw;
     uint32_t netmask;
+    uint32_t dns;         /* manual resolver; 0 = DHCP lease (static: gw)*/
     char ipp_uri[128];    /* ipp://host[:port][/path]                   */
     uint8_t page_size;    /* 0 = Letter, 1 = A4                         */
     uint16_t dpi;         /* 72..1440; default 300 (EPSON-proven)     */

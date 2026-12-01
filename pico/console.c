@@ -131,15 +131,20 @@ static bool commit(iw_console *c, const iw_cfg *before, bool full) {
 
 /* --- status ------------------------------------------------------------- */
 
-static void show_status(iw_console *c) {
+/* One multi-line report (LF between lines, no trailing newline), shared by
+ * the console `status` command and the Apple II ESC ~ S status page. */
+size_t iw_console_status_text(iw_console *c, char *out, size_t cap) {
+    if (!cap)
+        return 0;
+    out[0] = '\0';
     const iw_cfg *g = c->cfg;
-    char ip[16], rb[16], buf[OUT_CAP];
+    char ip[16], rb[16];
     fmt_ipv4(g->ip, ip, sizeof ip);
     if (g->rollback_rows)
         snprintf(rb, sizeof rb, "%u", (unsigned)g->rollback_rows);
     else
         snprintf(rb, sizeof rb, "auto");
-    snprintf(buf, sizeof buf,
+    int n = snprintf(out, cap,
              "ssid %s\npsk %s\ncountry %s\nnet %s%s%s\nipp %s\n"
              "page %s  dpi %u  color %s  pwgcolor %s\n"
              "autolf %s  idle %us  rollback %s",
@@ -152,14 +157,29 @@ static void show_status(iw_console *c) {
              : g->pwg_color == 1 ? "gray8"
                                  : "auto",
              g->auto_lf ? "on" : "off", (unsigned)g->idle_flush_s, rb);
-    c->puts_msg(c->print_ctx, buf);
+    if (n < 0)
+        return 0;
+    if ((size_t)n >= cap)
+        n = (int)cap - 1;
     if (c->status_extra) {
         char extra[OUT_CAP];
         extra[0] = '\0';
         c->status_extra(c->status_ctx, extra, sizeof extra);
-        if (extra[0])
-            c->puts_msg(c->print_ctx, extra);
+        if (extra[0]) {
+            int m = snprintf(out + n, cap - (size_t)n, "\n%s", extra);
+            if (m > 0) {
+                size_t room = cap - 1 - (size_t)n;
+                n += (size_t)m < room ? (size_t)m : room;
+            }
+        }
     }
+    return (size_t)n;
+}
+
+static void show_status(iw_console *c) {
+    char buf[2 * OUT_CAP];
+    iw_console_status_text(c, buf, sizeof buf);
+    c->puts_msg(c->print_ctx, buf);
 }
 
 /* --- dispatch ----------------------------------------------------------- */
@@ -177,6 +197,7 @@ bool iw_console_exec(iw_console *c, const char *line) {
             "cmds: help status ssid password country ipp net page dpi color\n"
             "      pwgcolor autolf idle rollback factory reboot test scan\n"
             "      join sample");
+        say(c, "apple ii: PRINT CHR$(27);\"~S\" prints a status sheet");
         return false;
     }
     if (word("status")) {

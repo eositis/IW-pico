@@ -402,9 +402,10 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
     if (resp_.close)
         disconnect();  // honor Connection: close; next page reconnects
     // HTTP 200 can still hide an IPP rejection (the EPSON's canned
-    // 0x0408 arrives behind exactly that).  Anything below 0x0100 is
-    // the successful-ok family.
-    if (resp_.ok && resp_.ippStatus < 0x0100) {
+    // 0x0408 arrives behind exactly that).  RFC 8011 4.1.10: 0x0100..0x01ff
+    // are successful-ignored/subscribed -- the job was accepted -- so the
+    // whole 0x00xx/0x01xx band counts; only 0x02xx+ is an error.
+    if (resp_.ok && resp_.ippStatus < 0x0200) {
         pagesSent_++;
         return R_DONE;
     }

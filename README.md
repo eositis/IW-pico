@@ -74,16 +74,32 @@ streams → band paper → PWG → chunked HTTP → decoded back to pixels and
 checked (mono and color scenarios, dead-server and half-dead-server
 fault injection, 100-page soak).
 
+Every firmware artifact stamps itself: `scripts/bump_build.cmake` runs
+POST_BUILD — only after the elf/bin/hex/uf2 rules really re-ran — so
+each successful link commits a fresh number into the tracked `BUILD_NUM`
+counter and regenerates `build-firmware/gen/iw_build.h` with the
+number, the UTC build date and the short git hash for the next one.
+`BUILD_NUM` therefore always names the last artifact that really built;
+no-op or interrupted builds burn nothing. The boot banner, `status` and
+the Apple II `ESC ~ S` status page all carry the stamp, so any printed
+sheet identifies the exact firmware that produced it. The counter is a
+tracked file and changes on each firmware build — commit it together
+with the work it was built from.
+
 ## Quickstart
 
 1. Flash the UF2, keep the USB-C cable attached, open the Pico's serial
    port (115200). You get a banner:
 
    ```
-   iw-pico: Apple II ImageWriter -> IPP (PWG). Type `help`.
-   band: 2040x2640px @240dpi mono, ring 768 slots
+   IW-pico build 10  2026-12-01 01:30Z  628210c
+   Apple II ImageWriter -> IPP (PWG). Type `help` on the USB console.
+   band: 2550x3300px @300dpi mono, ring ... slots
    net: no ssid configured (console: `ssid`... then `password`)
    ```
+
+   The build line tells you exactly which firmware is on the card; it
+   is repeated by `status` and printed by the Apple II status page.
 
 2. Point it at your network and printer:
 
@@ -121,9 +137,9 @@ First-boot bench checklist: **[docs/hil-checklist.md](docs/hil-checklist.md)**.
 | IP | DHCP | `net dhcp` / `net static ip gw mask` |
 | IPP URI | unset | `ipp ipp://host[:port][/path]` (port 631, path `/`) |
 | Page | US Letter | `page letter \| a4` |
-| DPI | 240 (any divisor of 1440, 72–1440) | `dpi` |
+| DPI | 300 (any value 72–1440; 300 is the network-printer standard) | `dpi` |
 | Color | mono | `color mono` / `color color` |
-| PWG color | auto | `pwgcolor auto \| gray1 \| srgb24` |
+| PWG color | auto | `pwgcolor auto \| gray8 \| srgb24` (`gray1` = alias) |
 | Auto-LF after CR | on | `autolf on \| off` |
 | Idle page flush | 8 s (0 = never) | `idle` |
 | Backfeed window | auto | `rollback` |

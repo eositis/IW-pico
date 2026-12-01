@@ -13,9 +13,9 @@
  *   ipp <uri...> | ipp clear
  *   net dhcp | net static A B C | net
  *   page letter | page a4
- *   dpi <72..1440 dividing 1440>
+ *   dpi <72..1440>              300 default and recommended
  *   color mono | color color
- *   pwgcolor auto | gray1 | srgb24
+ *   pwgcolor auto | gray8 | gray1 | srgb24   (gray1 = alias of gray8)
  *   autolf on | off
  *   idle <0..3600 seconds, 0 = never flush>
  *   rollback <0..2048 rows, 0 = auto>
@@ -83,6 +83,12 @@ typedef struct iw_console {
  * change was committed to the store (a setter succeeded), false for
  * queries, errors, and commands like `reboot` that do not change config. */
 bool iw_console_exec(iw_console *c, const char *line);
+
+/* Builds the same multi-line report `status` prints: one string, LF
+ * between the lines, no trailing newline, truncating at cap.  Returns the
+ * length written (excluding NUL).  Shared by the USB console and the
+ * Apple II ESC ~ S status page (see pico/main.cpp). */
+size_t iw_console_status_text(iw_console *c, char *out, size_t cap);
 
 #ifdef __cplusplus
 }

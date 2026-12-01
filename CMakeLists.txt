@@ -48,6 +48,51 @@ if(IW_PICO_FIRMWARE)
     cfg/cfg.c)
   target_include_directories(iw-pico PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 
+  # ---- build stamp -------------------------------------------------------
+  # Every artifact a successful firmware link produces gets its own
+  # number.  gen/iw_build.h always carries the *pending* number of the
+  # next artifact; scripts/bump_build.cmake -- run POST_BUILD, i.e. only
+  # after the elf/bin/hex/uf2 rules actually re-ran -- commits that number
+  # into the tracked BUILD_NUM and prepares the next one, so BUILD_NUM
+  # always names the last artifact that really built and the boot banner,
+  # `status` and the ESC ~ S status page echo exactly what the flashed
+  # uf2 is.
+  #
+  # Why the .relink marker: ninja computes its dirty set up front and
+  # never re-evaluates mid-run, so any "write header, compile after"
+  # scheme links one stamp behind.  .relink is touched only at the very
+  # end of a successful build -- after every compile of the build that
+  # preceded it -- so at the next build's load time it is newer than
+  # main.cpp.o (the one TU that includes the header) and forces that TU
+  # to recompile and the link to re-run, embedding the pending stamp the
+  # previous build prepared before this build even started: no ordering
+  # race exists.  Number committed == number linked, always; a build
+  # interrupted before POST_BUILD commits nothing and burns no number.
+  # Price: one TU recompile + relink per build, which is exactly what
+  # "every uf2 knows its own identity" costs.  Commit BUILD_NUM together
+  # with the work it was built from.
+  set(IW_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen)
+  file(MAKE_DIRECTORY ${IW_GEN_DIR})
+  set(IW_STAMP_SCRIPT ${CMAKE_CURRENT_LIST_DIR}/scripts/bump_build.cmake)
+  set(IW_STAMP_ARGS
+    -DNUM_FILE=${CMAKE_CURRENT_LIST_DIR}/BUILD_NUM
+    -DHEADER=${IW_GEN_DIR}/iw_build.h
+    -DREPO_DIR=${CMAKE_CURRENT_LIST_DIR}
+    -DTOUCH=${IW_GEN_DIR}/.relink)
+  if(NOT EXISTS ${IW_GEN_DIR}/iw_build.h)
+    execute_process(COMMAND ${CMAKE_COMMAND} ${IW_STAMP_ARGS} -DSEED=1
+                    -P ${IW_STAMP_SCRIPT})
+  endif()
+  if(NOT EXISTS ${IW_GEN_DIR}/.relink)
+    file(TOUCH ${IW_GEN_DIR}/.relink)
+  endif()
+  set_source_files_properties(pico/main.cpp PROPERTIES
+    OBJECT_DEPENDS ${IW_GEN_DIR}/.relink)
+  target_include_directories(iw-pico PRIVATE ${IW_GEN_DIR})
+  add_custom_command(TARGET iw-pico POST_BUILD
+    COMMAND ${CMAKE_COMMAND} ${IW_STAMP_ARGS} -P ${IW_STAMP_SCRIPT}
+    COMMENT "Committing iw-pico build stamp")
+
   # Vendored upstream files compile warning-clean upstream but not under our
   # -Wall -Wextra; keep them byte-identical and quiet instead of patching.
   set_source_files_properties(

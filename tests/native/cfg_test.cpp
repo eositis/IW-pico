@@ -72,6 +72,31 @@ static bool hasMagic(const MockFlash &m, uint32_t sec) {
            m.mem[sec + 2] == 'P' && m.mem[sec + 3] == 'C';
 }
 
+/* crc32 copy from cfg/cfg.c so a test can rewrite a stored record as if
+ * an older firmware had written it (the version field is covered by the
+ * checksum).  Record layout: magic(4) ver(2) len(2) seq(4) payload(251)
+ * crc(4); crc covers bytes [0, 12 + 251) == REC_HDR + P_LEN in cfg.c. */
+static uint32_t crc32Of(const uint8_t *p, uint32_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (c >> 1) ^ (0xEDB88320u & ~(uint32_t)((c & 1u) - 1u));
+    }
+    return ~c;
+}
+
+static void rewriteVer(MockFlash &m, uint32_t sec, uint16_t ver) {
+    uint8_t *r = m.mem.data() + sec;
+    r[4] = (uint8_t)ver;
+    r[5] = (uint8_t)(ver >> 8);
+    uint32_t c = crc32Of(r, 12 + 251);
+    r[263] = (uint8_t)c;
+    r[264] = (uint8_t)(c >> 8);
+    r[265] = (uint8_t)(c >> 16);
+    r[266] = (uint8_t)(c >> 24);
+}
+
 int main() {
     MockFlash fl;
     iw_flash_if f;
@@ -162,6 +187,53 @@ int main() {
     iw_cfg r7;
     CHECK(iw_cfg_load(&f, &r7));
     CHECK(r7.dpi == 300);
+
+    // 8. version migration: v1 records still load; the v1 default 240 dpi
+    //    becomes 300 while credentials carry over; a v1 dpi the user set
+    //    (not 240) is kept; the re-save upgrades the record to the current
+    //    version; unknown versions are ignored.
+    iw_cfg_factory(&f);
+    iw_cfg legacy = d;
+    strcpy(legacy.ssid, "OldRouter-2G");
+    strcpy(legacy.psk, "still-good-passphrase");
+    strcpy(legacy.ipp_uri, "ipp://old.lan:631/ipp/print");
+    legacy.dpi = 240;
+    CHECK(iw_cfg_save(&f, &legacy));
+    uint32_t sl = hasMagic(fl, SEC_A) ? SEC_A : SEC_B;
+    rewriteVer(fl, sl, 1);  // pretend it predates the dpi change
+    iw_cfg m1;
+    CHECK(iw_cfg_load(&f, &m1));
+    CHECK(m1.dpi == 300);
+    CHECK(!strcmp(m1.ssid, "OldRouter-2G"));
+    CHECK(!strcmp(m1.psk, "still-good-passphrase"));
+    CHECK(!strcmp(m1.ipp_uri, "ipp://old.lan:631/ipp/print"));
+    CHECK(m1.auto_lf == d.auto_lf);
+    // re-saving stamps the current version, and nothing re-migrates
+    CHECK(iw_cfg_save(&f, &m1));
+    iw_cfg m2;
+    CHECK(iw_cfg_load(&f, &m2));
+    CHECK(m2.dpi == 300);
+    // a v1 record holding a deliberate non-240 dpi is left alone
+    iw_cfg_factory(&f);
+    iw_cfg odd = d;
+    odd.dpi = 360;
+    strcpy(odd.ssid, "Odd");
+    CHECK(iw_cfg_save(&f, &odd));
+    uint32_t so = hasMagic(fl, SEC_A) ? SEC_A : SEC_B;
+    rewriteVer(fl, so, 1);
+    iw_cfg m3;
+    CHECK(iw_cfg_load(&f, &m3));
+    CHECK(m3.dpi == 360);
+    // a version from the future is unreadable (defaults, not garbage)
+    iw_cfg_factory(&f);
+    iw_cfg fut = d;
+    strcpy(fut.ssid, "Future");
+    CHECK(iw_cfg_save(&f, &fut));
+    uint32_t sf = hasMagic(fl, SEC_A) ? SEC_A : SEC_B;
+    rewriteVer(fl, sf, 9);
+    iw_cfg m4;
+    CHECK(!iw_cfg_load(&f, &m4));
+    CHECK(m4.dpi == 300);
 
     printf(failures ? "cfg_test: %d FAILURES\n" : "cfg_test: OK (%d)\n",
            failures);

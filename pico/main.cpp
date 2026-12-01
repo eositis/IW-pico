@@ -25,6 +25,10 @@
 #include "pico/stdio_usb.h"
 #include "pico/time.h"
 
+/* Generated at build time by scripts/bump_build.cmake (CMake target
+ * iw_build_stamp): IW_BUILD_NUM / IW_BUILD_DATE / IW_BUILD_GIT. */
+#include "iw_build.h"
+
 extern "C" {
 #include "a2pico.h"
 #include "apple/board.h"
@@ -404,7 +408,7 @@ bool reinit_dev(bool full) {
             }
         }
         if (!ok) {
-            printf("!! band paper init failed (dpi=%u color=%s)\n", g_cfg.dpi,
+            printf("!! band paper init failed (dpi=%u color=%s)\r\n", g_cfg.dpi,
                    g_cfg.color_mode ? "color" : "mono");
             return false;
         }
@@ -416,13 +420,26 @@ bool reinit_dev(bool full) {
     g_tlsProbeNext = make_timeout_time_ms(0);
     if (!g_jobs.begin(g_net, g_cfg.ipp_uri, g_jsRing, sizeof g_jsRing,
                       g_jsScratch, sizeof g_jsScratch))
-        printf("!! bad ipp uri '%s' (printing disabled)\n", g_cfg.ipp_uri);
+        printf("!! bad ipp uri '%s' (printing disabled)\r\n", g_cfg.ipp_uri);
     return true;
 }
 
 /* ---------------- console bindings --------------------------------------- */
+/* Terminal-safe line endings.  Multi-line reports (status, help, scan)
+ * carry bare LFs in their format strings; a serial terminal interprets LF
+ * as "next line, same column", so those stair-step.  Every LF -- embedded
+ * or trailing -- leaves as CRLF; the Apple II data path never passes
+ * through here (it goes byte-for-byte to the print engine). */
 void console_puts(void *, const char *msg) {
-    printf("%s\r\n", msg);
+    char prev = 0;
+    for (const char *p = msg; *p; p++) {
+        if (*p == '\n' && prev != '\r')
+            putchar('\r');
+        putchar(*p);
+        prev = *p;
+    }
+    if (prev != '\n')
+        fputs("\r\n", stdout);
 }
 
 /* Full radio restart on any networking change (ssid, psk, country, ip
@@ -490,8 +507,10 @@ void status_extra(void *, char *out, size_t cap) {
     default:             ns = "off";    break;
     }
     snprintf(out, cap,
-             "up %llus  rx %lu  band live %d  queued %d  drop p%lu/i%lu\r\n"
+             "build %u %s %s  up %llus  rx %lu  band live %d  queued %d  "
+             "drop p%lu/i%lu\n"
              "net %s%s  tls %s  sent %u  failed %u  last http %u/0x%04x  ring %d",
+             (unsigned)IW_BUILD_NUM, IW_BUILD_DATE, IW_BUILD_GIT,
              (unsigned long long)up, (unsigned long)g_rxBytes,
              g_band.liveRows(), g_band.pagesQueued(),
              (unsigned long)g_band.droppedPages(),
@@ -503,6 +522,101 @@ void status_extra(void *, char *out, size_t cap) {
 }
 
 iw_console g_console;
+
+/* ---------------- Apple II in-band control trigger ------------------------
+ * From the Apple II:
+ *     PRINT CHR$(27);"~S"
+ * The resulting ESC '~' 'S' is consumed here and never reaches the print
+ * engine: instead, a status page goes through the normal pipeline (own IPP
+ * job, own sheet).  That is the closest thing to "opening the control panel"
+ * from the Apple II -- the printer slot is write-only, so a full interactive
+ * console would need full-duplex terminal-mode card emulation (see
+ * docs/apple2-guide.md).
+ * Bytes borrowed for a partial match are re-emitted verbatim if the
+ * sequence does not complete; ordinary escape sequences (ESC @, ESC P, ...)
+ * pass through byte-for-byte. */
+int g_escSt = 0;  // 0 idle, 1 saw ESC, 2 saw ESC '~'
+bool g_statusPageReq = false;
+
+/* One byte of the Apple II stream into the ImageWriter decoder.  Returns
+ * true if any byte reached the engine (a held partial match does not count
+ * yet), which keeps g_rxActive honest for a stream that is pure trigger. */
+bool pump_apple_byte(uint8_t b) {
+    bool wrote = false;
+    if (g_escSt == 1) {
+        if (b == '~') {
+            g_escSt = 2;
+            return false;  // keep ESC and '~' pending
+        }
+        g_escSt = 0;
+        static const uint8_t esc = 0x1b;
+        g_printer->write(&esc, 1);  // false alarm: it was real ink
+        wrote = true;
+    } else if (g_escSt == 2) {
+        g_escSt = 0;
+        if (b == 'S') {
+            g_statusPageReq = true;  // complete: swallow all three bytes
+            return false;
+        }
+        static const uint8_t esc_tilde[2] = {0x1b, '~'};
+        g_printer->write(esc_tilde, 2);
+        wrote = true;
+    }
+    if (b == 0x1b) {
+        g_escSt = 1;  // might be ESC @ ... or the start of a trigger
+        return wrote;
+    }
+    g_printer->write(&b, 1);
+    return true;
+}
+
+/* Print the `status` report as its own sheet.  A user page in progress is
+ * closed first (it prints as its own job); the next byte starts a fresh
+ * page.  Line ends use plain CR when the emulated autoLF DIP is on -- the
+ * engine feeds the line itself -- and CR+LF otherwise. */
+void print_status_page() {
+    static char txt[480];
+    iw_console_status_text(&g_console, txt, sizeof txt);
+    static const char cr[1] = {'\r'};
+    static const char crlf[2] = {'\r', '\n'};
+    const char *eol;
+    size_t eoln;
+    if (g_cfg.auto_lf) {
+        eol = cr;
+        eoln = 1;
+    } else {
+        eol = crlf;
+        eoln = 2;
+    }
+    if (g_rxActive) {
+        g_rxActive = false;
+        g_printer->finish();
+        g_band.finish();
+        g_printer->newPage();
+    }
+    char *p = txt;
+    while (*p) {
+        char *q = strchr(p, '\n');
+        size_t len = q ? (size_t)(q - p) : strlen(p);
+        size_t off = 0;
+        while (off < len) {  // 132-column page: wrap, never clip
+            size_t take = len - off > 128 ? 128 : len - off;
+            g_printer->write((const uint8_t *)p + off, take);
+            off += take;
+            if (off < len)
+                g_printer->write((const uint8_t *)eol, eoln);
+        }
+        g_printer->write((const uint8_t *)eol, eoln);
+        if (!q)
+            break;
+        p = q + 1;
+    }
+    static const uint8_t ff = 0x0c;  // form feed: status goes now
+    g_printer->write(&ff, 1);
+    g_printer->finish();
+    g_band.finish();
+    g_printer->newPage();
+}
 
 /* ---------------- USB console line editor -------------------------------- */
 void console_poll() {
@@ -542,6 +656,8 @@ void check_a2_reset() {
     bool asserted = !gpio_get(kPinReset);
     if (asserted && !was_asserted) {
         g_rxActive = false;
+        g_escSt = 0;        // a half-received ESC ~ S dies with the old session
+        g_statusPageReq = false;
         uint8_t b;
         while (g_printer->takeReply(&b, 1))
             ;
@@ -1032,7 +1148,9 @@ int main() {
     if (a2pico_radio())
         gpio_pull_up(kPinReset);
 
-    printf("\r\niw-pico: Apple II ImageWriter -> IPP (PWG). Type `help`.\r\n");
+    printf("\r\nIW-pico build %u  %s  %s\r\n", (unsigned)IW_BUILD_NUM,
+           IW_BUILD_DATE, IW_BUILD_GIT);
+    printf("Apple II ImageWriter -> IPP (PWG). Type `help` on the USB console.\r\n");
     printf("band: %dx%dpx @%udpi %s, ring %d slots\r\n", g_band.widthPx(),
            g_band.heightPx(), g_band.dpi(), g_band.planes() > 1 ? "color" : "mono",
            g_band.ringSlots());
@@ -1055,22 +1173,29 @@ int main() {
          * can add to the ring: a CR inks a line below the line feeds that
          * preceded it.  Checked before every byte. */
         int got = 0;
+        bool inked = false;
         while (got < 64 && multicore_fifo_rvalid() &&
                !g_band.backpressured(g_burstRows)) {
             uint8_t b = (uint8_t)multicore_fifo_pop_blocking();
-            g_printer->write(&b, 1);
+            inked |= pump_apple_byte(b);
             g_rxBytes++;
             got++;
         }
         if (got) {
-            g_rxActive = true;
             g_lastRxUs = now;
+            if (inked)
+                g_rxActive = true;
         } else if (multicore_fifo_rvalid()) {
             /* Bytes are waiting but not being taken (ring backpressure, or
              * the loop was blocked in a TLS connect): the Apple II is still
              * sending, so this is not idleness.  Without this the 8 s idle
              * timer fires mid-document and breaks the page early. */
             g_lastRxUs = now;
+        }
+        if (g_statusPageReq) {  // ESC ~ S from the Apple II
+            g_statusPageReq = false;
+            print_status_page();
+            g_lastRxUs = now;  // full idle window from the trigger, not the last byte
         }
 
         /* 2. Reply bytes back to the Apple II (C009 reads, SSC style).
@@ -1087,6 +1212,13 @@ int main() {
         if (g_rxActive && g_cfg.idle_flush_s &&
             now - g_lastRxUs > (int64_t)g_cfg.idle_flush_s * 1000000) {
             g_rxActive = false;
+            if (g_escSt) {
+                /* ESC (~) borrowed for a trigger match: the stream ended,
+                 * so it was real ink -- emit exactly what is pending. */
+                static const uint8_t esc_tilde[2] = {0x1b, '~'};
+                g_printer->write(esc_tilde, (size_t)g_escSt);
+                g_escSt = 0;
+            }
             g_printer->finish();
             g_band.finish();
             /* One sheet per IPP job: the next print starts at the top of

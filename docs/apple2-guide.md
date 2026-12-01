@@ -130,6 +130,26 @@ return, which is what a real ImageWriter needs — set `autolf off` if
 your software sends CR+LF pairs itself, otherwise output will be
 double-spaced.
 
+### Printing a status page from the Apple II
+
+The printer slot is write-only — there is no way back to the card, so
+a full interactive console from the Apple II would need full-duplex
+terminal-mode card emulation (not implemented). The practical
+shortcut is an in-band trigger:
+
+```basic
+10 PRINT CHR$(27);"~S"
+```
+
+The firmware swallows the three-byte sequence `ESC ~ S` and prints a
+status sheet through the normal pipeline — settings, network state,
+uptime, page counters and the firmware build stamp — as its own page.
+Any page in flight is closed and sent first, and the next byte after
+the trigger starts a fresh sheet. The sequence only counts as a whole:
+lone `ESC` bytes and ordinary ImageWriter escapes (`ESC @`, `ESC P`,
+backfeed graphics...) pass through byte-for-byte, and a partial match
+(`ESC ~` followed by anything but `S`) prints literally.
+
 ## 4. Color printing
 
 The ImageWriter ribbon's 4 CMYK planes are tracked per pixel; with
@@ -143,10 +163,10 @@ pwgcolor srgb24     ← send color raster (default: auto)
 Black, yellow, magenta, cyan — and the overlapping orange/green/purple
 "double" colors — come out as the composite colors you'd see on real
 ribbon paper. With the default `pwgcolor auto`, mono pages go out as
-tiny 1-bit rasters and color pages as `srgb24`; `pwgcolor gray1`
-forces everything (including colors) to 1-bit black-and-white, and
-`color mono` flattens all ink to black at render time — the fastest
-path.
+tiny 1-bit rasters and color pages as `srgb24`; `pwgcolor gray8`
+(alias `gray1`) forces everything including colors into grayscale
+ink, and `color mono` flattens all ink to black at render time — the
+fastest path.
 
 A good end-to-end check is any Apple II graphics demo using the ribbon
 colors (e.g. software that emits `ESC K 1..4`).
@@ -166,9 +186,9 @@ help status ssid password country ipp net page dpi color
 | `ipp <uri>` | printer URI, `ipp://host[:port][/path]` |
 | `net` / `net dhcp` / `net static ip gw mask` | IP configuration |
 | `page letter` / `page a4` | page size |
-| `dpi <n>` | render density: any divisor of 1440, 72–1440 (default 240) |
+| `dpi <n>` | render density: 72–1440 (default 300, the network-printer standard) |
 | `color mono` / `color color` | ribbon color tracking |
-| `pwgcolor auto` / `gray1` / `srgb24` | wire raster format |
+| `pwgcolor auto` / `gray8` / `srgb24` | wire raster format (`gray1` = alias of `gray8`) |
 | `autolf on` / `off` | auto line-feed after carriage-return |
 | `idle <s>` | flush a silent page after n seconds (0–3600, 0 = never) |
 | `rollback <rows>` | backfeed window in band rows, 0–2048 (0 = auto) |
@@ -186,22 +206,32 @@ Invalid input is rejected with a `usage:`/`invalid:` message and is
 ### Reading `status`
 
 ```
-ssid MyWifi  psk set  country US  net dhcp  ipp ipp://192.168.1.50/ipp/print
-page letter  dpi 240  color mono  pwgcolor auto
+ssid MyWifi
+psk set
+country US
+net dhcp
+ipp ipp://192.168.1.50:631/ipp/print
+page letter  dpi 300  color mono  pwgcolor auto
 autolf on  idle 8s  rollback auto
-up 312s  rx 4815  band live 41  queued 1  drop p0/i0
-net up 192.168.1.123  sent 3  failed 0  last http 200  ring 2410
+build 10 2026-12-01 01:30Z 628210c  up 312s  rx 4815  band live 41  queued 1  drop p0/i0
+net up 192.168.1.123  tls off  sent 3  failed 0  last http 200/0x0000  ring 2410
 ```
+
+The last two lines are the live half; everything above is the stored
+configuration. The same report goes to paper via `ESC ~ S` from the
+Apple II (section 3).
 
 | Field | Meaning |
 |---|---|
+| `build` | firmware build number, UTC build date, git short hash — every build increments the number, so a printed sheet identifies its firmware |
 | `up` / `rx` | uptime, bytes received from the Apple II |
 | `band live` | rows of page currently in the rolling window |
 | `queued` | closed pages waiting to stream (0–2 typical) |
 | `drop p…/i…` | **pages dropped / ink rows dropped** — nonzero means the printer or network couldn't keep up and pages were lost. Lower `dpi`, fix Wi-Fi, or check the printer queue |
 | `net` | `off` / `joining` / `no ip` / `up <addr>` |
+| `tls` | IPPS transport active (printer answered plain IPP with 426) |
 | `sent` / `failed` | pages accepted by the printer / failed since boot |
-| `last http` | HTTP status of the last job (0 = never reached a server) |
+| `last http` | HTTP + IPP status of the last job (`200/0x0000` = perfect; `200/0x0408` = HTTP fine but printer rejected) |
 | `ring` | bytes buffered awaiting the socket (transient is normal) |
 
 `test` failures read directly: `net down (joining)` — still
@@ -215,14 +245,22 @@ Settings are journaled to a pair of dedicated flash sectors (double
 buffering, CRC + sequence numbers; the a2pico Wi-Fi credential area is
 left untouched). Power-cycling the Apple II loses nothing: the card
 boots, rejoins the network and prints. `factory` erases the journal;
-defaults: Letter, 240 dpi, mono, auto, auto-LF on, 8 s idle, DHCP,
+defaults: Letter, 300 dpi, mono, auto, auto-LF on, 8 s idle, DHCP,
 country US.
+
+Stored settings are versioned. Old (v1) records are read and upgraded
+on the fly: the only value that changes is the old 240 dpi default,
+which becomes 300; Wi-Fi credentials, the IPP URI and every deliberate
+choice survive. The next `save` rewrites the record as v2.
 
 ## 7. Tuning
 
-* **dpi**: 240 is the sweet spot. Color at 300 dpi looks crisper but
-  roughly doubles wire bytes (srgb24 line ≈ 7.6 KB before PackBits);
-  on a busy 2.4 GHz network watch `drop`/`failed` counts.
+* **dpi**: 300 is the default and the de-facto standard for network
+  printers — most raster engines resample anything else, so 300 is
+  both the sharpest and the least surprising. 240 stays available
+  (`dpi 240`) and roughly halves wire bytes; color at 300 dpi looks
+  crisper but roughly doubles them (srgb24 line ≈ 7.6 KB before
+  PackBits) — on a busy 2.4 GHz network watch `drop`/`failed` counts.
 * **idle**: set longer (e.g. `idle 30`) for software that prints with
   long pauses mid-page; `idle 0` when the app always sends form feeds.
 * **rollback**: the backfeed window. `auto` sizes it to the page;

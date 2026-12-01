@@ -5,7 +5,9 @@
 /* ---- record layout ----------------------------------------------------- */
 
 #define MAGIC 0x43505749u /* 'I','W','P','C' little-endian */
-#define VER 1
+#define VER 2  /* v2: 300 dpi became the default; v1 records are still
+                * readable and migrate once on load (see iw_cfg_load). */
+#define VER_MIN 1
 #define REC_HDR 12  /* magic, ver:len, seq */
 /* CRC trails the payload; the program length is padded to one flash page
  * (256 B) because the bootrom programs in page units. */
@@ -159,6 +161,7 @@ typedef struct {
     uint32_t seq;
     uint8_t payload[P_LEN];
     uint16_t len;
+    uint16_t ver;
 } Rec;
 
 static bool readSector(const iw_flash_if *f, uint32_t base, Rec *out) {
@@ -168,7 +171,8 @@ static bool readSector(const iw_flash_if *f, uint32_t base, Rec *out) {
         return false;
     if (g32(buf + 0) != MAGIC)
         return false;
-    if (g16(buf + 4) != VER)
+    uint16_t ver = g16(buf + 4);
+    if (ver < VER_MIN || ver > VER)
         return false;
     uint16_t len = g16(buf + 6);
     if (len > P_LEN)
@@ -178,6 +182,7 @@ static bool readSector(const iw_flash_if *f, uint32_t base, Rec *out) {
     out->valid = true;
     out->seq = g32(buf + 8);
     out->len = len;
+    out->ver = ver;
     memcpy(out->payload, buf + REC_HDR, len);
     return true;
 }
@@ -201,7 +206,19 @@ bool iw_cfg_load(const iw_flash_if *f, iw_cfg *c) {
         best = &b;
     if (!best)
         return false;
-    return deserialize(best->payload, best->len, c) ? true : false;
+    if (!deserialize(best->payload, best->len, c))
+        return false;
+    if (best->ver < VER) {
+        /* v1 firmware persisted the old 240 dpi default. 300 dpi is the
+         * de-facto standard now (and the value real IPP endpoints accept
+         * for full-letter PWG pages), so the legacy default reads as
+         * "never configured" and becomes 300.  A dpi the user actually
+         * set on v1 is not 240 and carries over untouched -- as do SSID,
+         * keys and the IPP URI.  The next save rewrites the v2 record. */
+        if (c->dpi == 240)
+            c->dpi = 300;
+    }
+    return true;
 }
 
 bool iw_cfg_save(const iw_flash_if *f, const iw_cfg *c) {

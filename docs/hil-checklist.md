@@ -26,19 +26,31 @@ cmake --build build-firmware
 
 - [ ] `build-firmware/iw-pico.uf2` exists;
       `picotool info` shows family `rp2350-arm-s`, name `iw-pico`
+- [ ] Build stamp committed (cmake prints `iw-pico build N @ ... committed;
+      N+1 prepared`); `BUILD_NUM` == N and matches this uf2's embedded
+      stamp; `build-firmware/gen/iw_build.h` exists — commit `BUILD_NUM`
+      with the work it was built from
 - [ ] BOOTSEL (hold button → plug USB) → copy UF2 → board reboots
-- [ ] `arm-none-eabi-size iw-pico.elf` sanity: text ≈ 485 K, bss ≈ 351 K
+- [ ] `arm-none-eabi-size iw-pico.elf` sanity: text ≈ 642 K, bss ≈ 413 K
 
 ## 2. Console bring-up (no Apple II yet)
 
 Open the CDC port at 115200.
 
 - [ ] Banner:
-      `iw-pico: Apple II ImageWriter -> IPP (PWG). Type `help`.`
-      plus a `band: …px @240dpi mono, ring N slots` line
-- [ ] `status` echoes defaults (letter, 240, mono, auto, autolf on, idle 8s, dhcp)
+      `IW-pico build N  YYYY-MM-DD HH:MMZ  <git-hash>` (N/hash must match
+      the cmake stamp line) then
+      `Apple II ImageWriter -> IPP (PWG). Type `help` on the USB console.`
+      plus a `band: …px @300dpi mono, ring N slots` line
+- [ ] `status` echoes defaults (letter, 300, mono, auto, autolf on, idle 8s, dhcp)
+- [ ] Every console response starts flush at the left margin (CRLF line
+      endings — no stair-stepped `status`/`help` output)
+- [ ] `status` contains `build N ... up ...` (same N as the banner)
 - [ ] No `!! ` lines. (`!! band paper init failed` or `!! bad ipp uri`
       = config corruption → `factory`)
+- [ ] Upgrading from older firmware: `status` still shows the old
+      `ssid`, but `dpi 300` (v1 240-default migrates; a hand-set
+      non-240 dpi is kept)
 
 ## 3. Network
 
@@ -96,6 +108,10 @@ only provides the console, the bus runs off the slot).
 - [ ] Insert in slot n, power on Apple II
 - [ ] `PR#n` then `PRINT "HELLO"` + `PRINT CHR$(12)` + `PR#0`
 - [ ] Page prints within `idle` seconds or at the form feed
+- [ ] `PRINT CHR$(27);"~S"` → a status sheet (settings + counters +
+      build line) prints on its own page; surrounding text unaffected
+- [ ] Bare `ESC` traffic (normal driver init, `ESC @`...) never
+      triggers the status page and never prints a blank sheet
 - [ ] No garbled output: if doubled lines → `autolf off`; if stair-
       stepped → leave `autolf on` (default)
 

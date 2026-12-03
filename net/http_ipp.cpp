@@ -1,5 +1,6 @@
 #include "net/http_ipp.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -483,4 +484,91 @@ extern "C" bool iw_ipp_pick_queue(const iw_ipp_attrs *attrs,
         return false;
     std::memcpy(out, chosen, n + 1);
     return true;
+}
+
+static const char *uri_path(const char *uri) {
+    const char *p = std::strstr(uri, "://");
+    if (!p)
+        return uri;
+    p += 3;
+    while (*p && *p != '/')
+        p++;
+    return *p ? p : "/";
+}
+
+static bool copy_fit(char *dst, size_t cap, const char *src) {
+    size_t n = std::strlen(src);
+    if (n >= cap)
+        return false;
+    std::memcpy(dst, src, n + 1);
+    return true;
+}
+
+extern "C" int iw_ipp_prefer_tls(const iw_ipp_attrs *attrs, char *uri, size_t cap) {
+    const char *path;
+    const char *any = nullptr;
+    if (!uri || cap == 0 || !uri[0])
+        return 0;
+    if (std::strncmp(uri, "ipps://", 7) == 0)
+        return 1;
+    path = uri_path(uri);
+    if (attrs) {
+        for (int i = 0; i < attrs->nuri; i++) {
+            if (std::strncmp(attrs->uri[i], "ipps://", 7) != 0)
+                continue;
+            if (!any)
+                any = attrs->uri[i];
+            if (std::strcmp(uri_path(attrs->uri[i]), path) == 0)
+                return copy_fit(uri, cap, attrs->uri[i]) ? 1 : 0;
+        }
+        if (any && copy_fit(uri, cap, any))
+            return 1;
+    }
+    /* The browse saw _ipps even when the attribute list did not say so. */
+    if (std::strncmp(uri, "ipp://", 6) == 0) {
+        size_t n = std::strlen(uri);
+        if (n + 1 >= cap)
+            return 0;
+        std::memmove(uri + 4, uri + 3, n - 3 + 1);
+        uri[3] = 's';
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" int iw_ipp_pwg_kind(const char *pwg) {
+    char buf[96];
+    size_t i;
+    int color = 0;
+    int gray = 0;
+    if (!pwg || !pwg[0])
+        return 0;
+    for (i = 0; pwg[i] && i + 1 < sizeof buf; i++) {
+        char c = pwg[i];
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + 32);
+        buf[i] = c;
+    }
+    buf[i] = '\0';
+    if (std::strstr(buf, "rgb"))
+        color = 1;
+    if (std::strstr(buf, "gray") || std::strstr(buf, "grey") ||
+        std::strstr(buf, "black"))
+        gray = 1;
+    if (color)
+        return 1;
+    if (gray)
+        return 2;
+    return 0;
+}
+
+extern "C" int iw_ipp_pick_printer(const int *kind, int n, int wantColor) {
+    int want = wantColor ? 1 : 2;
+    if (!kind || n <= 0)
+        return -1;
+    for (int i = 0; i < n; i++) {
+        if (kind[i] == want)
+            return i;
+    }
+    return -1;
 }

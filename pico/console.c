@@ -200,7 +200,8 @@ bool iw_console_exec(iw_console *c, const char *line) {
             "cmds: help status ssid password country ipp net page dpi color\n"
             "      autolf idle rollback factory reboot test scan\n"
             "      join sample trace\n"
-            "      ipp find <ip>   probe that printer and save its queue");
+            "      ipp find <ip>   probe that printer and save its queue\n"
+            "      ipp discover    list printers; saves one when none is set");
         say(c, "apple ii: PRINT CHR$(27);\"~S\" prints a status sheet");
         return false;
     }
@@ -284,6 +285,47 @@ bool iw_console_exec(iw_console *c, const char *line) {
                 return false;
             if (!uri_ok(uri)) {
                 say(c, "find: printer URI does not fit");
+                return false;
+            }
+            snprintf(c->cfg->ipp_uri, sizeof c->cfg->ipp_uri, "%s", uri);
+            return commit(c, &before, false);
+        }
+        if (n2 == 8 && !memcmp(rest, "discover", 8)) {
+            const char *r3;
+            size_t n3 = token(r2, &r3);
+            char which[8];
+            size_t i;
+            if (*skip_spaces(r3) || n3 >= sizeof which) {
+                say(c, "usage: ipp discover [n]");
+                return false;
+            }
+            which[0] = '\0';
+            if (n3) {
+                memcpy(which, r2, n3);
+                which[n3] = '\0';
+                for (i = 0; i < n3; i++) {
+                    if (which[i] < '0' || which[i] > '9' || which[0] == '0') {
+                        say(c, "usage: ipp discover [n]");
+                        return false;
+                    }
+                }
+            }
+            if (!c->discover) {
+                say(c, "ipp discover: not available in this build");
+                return false;
+            }
+            char uri[128];
+            uri[0] = '\0';
+            char out[512];
+            out[0] = '\0';
+            bool ok = c->discover(c->discover_ctx, which, uri, sizeof uri,
+                                  out, sizeof out);
+            if (out[0])
+                say(c, "%s", out);
+            if (!ok)
+                return false;
+            if (!uri_ok(uri)) {
+                say(c, "discover: printer URI does not fit");
                 return false;
             }
             snprintf(c->cfg->ipp_uri, sizeof c->cfg->ipp_uri, "%s", uri);

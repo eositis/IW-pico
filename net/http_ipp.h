@@ -104,6 +104,20 @@ bool iw_ipp_walk_attrs(const uint8_t *body, size_t len, iw_ipp_attrs *out);
 bool iw_ipp_pick_queue(const iw_ipp_attrs *attrs, const char *fallback,
                        char *out, size_t cap);
 
+/* When the browse saw _ipps, keep an encrypted queue. If attrs lists an
+ * ipps URI, that replaces uri; otherwise an ipp:// URI gains an 's'.
+ * Returns 1 when uri is ipps:// on return. */
+int iw_ipp_prefer_tls(const iw_ipp_attrs *attrs, char *uri, size_t cap);
+
+/* pwg-raster-document-type-supported, comma-joined.
+ * 1 = a color type is listed (srgb / rgb), 2 = gray or black only, 0 = unknown. */
+int iw_ipp_pwg_kind(const char *pwg);
+
+/* Index of the first printer that matches the card's color mode.
+ * wantColor nonzero selects kind 1; otherwise kind 2 (gray only).
+ * -1 when none match. */
+int iw_ipp_pick_printer(const int *kind, int n, int wantColor);
+
 #ifdef __cplusplus
 }
 #endif

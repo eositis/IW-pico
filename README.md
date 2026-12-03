@@ -117,9 +117,14 @@ with the work it was built from.
    ipp find 192.168.1.50
    ```
 
-   `ipp find` tries the usual queue paths on port 631 and saves the one
-   the printer reports, so you do not have to know `/ipp/print`. A URI
-   can still be set by hand (`ipp ipp://192.168.1.50:631/ipp/print`).
+   Once Wi-Fi is up and no printer is saved, the card looks for printers
+   on the LAN and saves one (encrypted when the printer offers it).
+   `ipp discover` lists them; `ipp discover 1` saves that one. A guest
+   network often blocks the search; `ipp find 192.168.1.50` then probes
+   port 631 and saves the queue the printer reports, so you do not have
+   to know `/ipp/print`.
+   A URI can still be set by hand
+   (`ipp ipp://192.168.1.50:631/ipp/print`).
    Watch `net: up 192.168.1.123`, then verify with `test` (sends an IPP
    Get-Printer-Attributes probe and reports the HTTP status) and `sample`
    (queues a canned self-test page through the real print pipeline).
@@ -153,7 +158,7 @@ First-boot bench checklist: **[docs/hil-checklist.md](docs/hil-checklist.md)**.
 | Country | `US` | `country` |
 | IP | DHCP | `net dhcp` / `net static ip gw mask` |
 | DNS resolver | DHCP server (gateway when static) | `net dns <ipv4>` / `net dns clear` |
-| IPP URI | unset | `ipp find <ipv4>`, or `ipp ipp://host[:port][/path]` (port 631, path `/`; host = IP or hostname) |
+| IPP URI | unset | `ipp discover` / `ipp discover <n>`, `ipp find <ipv4>`, or `ipp ipp://host[:port][/path]` (port 631, path `/`; host = IP or hostname) |
 | Page | US Letter | `page letter \| a4` |
 | DPI | 300 (any value 72–1440; 300 is the network-printer standard) | `dpi` |
 | Color | color | `color color` (default) / `color mono` (faster, black ink only) |

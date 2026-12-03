@@ -41,6 +41,11 @@ add_executable(ipp_test ipp_test.cpp)
 target_link_libraries(ipp_test PRIVATE iwcore)
 add_test(NAME ipp COMMAND ipp_test)
 
+# mDNS browse: one uncompressed answer updates a printer slot. No multicast.
+add_executable(mdns_browse_test mdns_browse_test.cpp)
+target_link_libraries(mdns_browse_test PRIVATE iwcore)
+add_test(NAME mdns_browse COMMAND mdns_browse_test)
+
 # TLS plumbing around JobStream (scheme handling, tls flag, ipps printer-uri,
 # stale keep-alive replacement) over an in-memory fake transport.
 add_executable(jobstream_tls_test jobstream_tls_test.cpp)

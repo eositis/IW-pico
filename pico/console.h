@@ -10,7 +10,7 @@
  *   ssid <name...> | ssid clear          rest-of-line argument
  *   password <secret...> | password clear
  *   country XX
- *   ipp <uri...> | ipp clear | ipp find <ipv4>
+ *   ipp <uri...> | ipp clear | ipp find <ipv4> | ipp discover [n]
  *   net dhcp | net static A B C | net
  *   page letter | page a4
  *   dpi <72..1440>              300 default and recommended
@@ -70,6 +70,12 @@ typedef struct iw_console {
     bool (*find)(void *ctx, const char *ip, char *uri, size_t uriCap,
                  char *out, size_t outCap);
     void *find_ctx;
+    /* `ipp discover` with which empty lists printers into out and returns
+     * false. `ipp discover <n>` writes choice n's URI. Returns true only
+     * when that URI should be saved. NULL on host builds. */
+    bool (*discover)(void *ctx, const char *which, char *uri, size_t uriCap,
+                     char *out, size_t outCap);
+    void *discover_ctx;
     bool (*sample)(void *ctx, char *out, size_t cap);  /* `sample` */
     void *sample_ctx;
     /* `scan`: active 2.4 GHz survey, one report per distinct AP.  May

@@ -197,6 +197,7 @@ to finish sooner. There is no separate raster-format setting.
 help status ssid password country ipp net page dpi color
      autolf idle rollback factory reboot test scan join sample trace
      ipp find <ip>   probe that printer and save its queue
+     ipp discover    list printers; saves one when none is set
 ```
 
 | Command | Effect |
@@ -206,6 +207,7 @@ help status ssid password country ipp net page dpi color
 | `country XX` | 2-letter ISO WLAN country code |
 | `ipp <uri>` | printer URI, `ipp://host[:port][/path]` |
 | `ipp find <ipv4>` | probe port 631 and save the queue (`/ipp/print` and the other usual paths). Prints the model and the formats the printer reported |
+| `ipp discover` | list up to 4 printers (`_ipp._tcp`, then `_ipps._tcp`). The same address once, preferring the encrypted queue. With no printer saved, one match is probed and saved; several are matched to color or mono. `ipp discover <n>` saves that one. Also runs by itself once Wi-Fi is up and no queue is set |
 | `net` / `net dhcp` / `net static ip gw mask` | IP configuration |
 | `net dns <ipv4>` / `net dns clear` | DNS resolver override (default: DHCP server, gateway when static) |
 | `page letter` / `page a4` | page size |

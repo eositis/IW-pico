@@ -254,6 +254,34 @@ int main() {
         CHECK(!iw_ipp_walk_attrs(body.b.data(), 4, &a));
     }
 
+    CHECK(iw_ipp_pwg_kind("sgray_8, srgb_8") == 1);
+    CHECK(iw_ipp_pwg_kind("sgray_8") == 2);
+    CHECK(iw_ipp_pwg_kind("black_1") == 2);
+    CHECK(iw_ipp_pwg_kind("") == 0);
+    {
+        int kinds[] = {1, 2, 1};
+        CHECK(iw_ipp_pick_printer(kinds, 3, 1) == 0);
+        CHECK(iw_ipp_pick_printer(kinds, 3, 0) == 1);
+        int onlyColor[] = {1, 1};
+        CHECK(iw_ipp_pick_printer(onlyColor, 2, 0) == -1);
+    }
+    {
+        iw_ipp_attrs tls{};
+        char uri[128];
+        snprintf(tls.uri[0], sizeof tls.uri[0], "%s",
+                 "ipp://192.168.0.243:631/ipp/print");
+        snprintf(tls.uri[1], sizeof tls.uri[1], "%s",
+                 "ipps://192.168.0.243:631/ipp/print");
+        tls.nuri = 2;
+        snprintf(uri, sizeof uri, "%s", "ipp://192.168.0.243:631/ipp/print");
+        CHECK(iw_ipp_prefer_tls(&tls, uri, sizeof uri) == 1);
+        CHECK(!strcmp(uri, "ipps://192.168.0.243:631/ipp/print"));
+        snprintf(uri, sizeof uri, "%s", "ipp://192.168.0.9:631/ipp/print");
+        iw_ipp_attrs none{};
+        CHECK(iw_ipp_prefer_tls(&none, uri, sizeof uri) == 1);
+        CHECK(!strcmp(uri, "ipps://192.168.0.9:631/ipp/print"));
+    }
+
     if (failures) {
         printf("ipp_test: %d failure(s)\n", failures);
         return 1;

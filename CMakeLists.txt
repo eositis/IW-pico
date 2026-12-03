@@ -45,6 +45,7 @@ if(IW_PICO_FIRMWARE)
     net/http_ipp.cpp
     net/jobstream.cpp
     net/lwip_transport.cpp
+    net/mdns_browse.c
     cfg/cfg.c)
   target_include_directories(iw-pico PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 
@@ -121,7 +122,10 @@ if(IW_PICO_FIRMWARE)
     # TLS client for IPPS (printers that answer plain IPP with 426).  The
     # mbedTLS feature set lives in mbedtls_config.h at the project root.
     pico_lwip_mbedtls
-    pico_mbedtls)
+    pico_mbedtls
+    # One-shot _ipp / _ipps browse. The card answers iw-pico.local; it
+    # does not advertise a printer service.
+    pico_lwip_mdns)
   # The generated PIO header lands in the root build dir and the `a2pico`
   # interface target carries its include dir + ordering (pico_generate_pio_
   # header runs inside the deferred a2pico_init, same as upstream demos).
@@ -153,6 +157,7 @@ else()
     net/transport.cpp
     net/http_ipp.cpp
     net/jobstream.cpp
+    net/mdns_browse.c
     cfg/cfg.c)
   target_include_directories(iwcore PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 

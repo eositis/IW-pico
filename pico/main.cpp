@@ -15,6 +15,7 @@
  */
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <malloc.h>
 #include <string.h>
 #include <unistd.h>
@@ -46,6 +47,25 @@ extern "C" {
 #include "lwip/dns.h"
 #include "lwip/ip4_addr.h"
 #include "lwip/netif.h"
+#include "lwip/apps/mdns.h"
+#include "net/mdns_browse.h"
+
+/* Browse results. The search callback runs inside lwIP and only writes
+ * this table; it does not connect or allocate. */
+static iw_mdns_table g_disc;
+static int g_discTls;
+
+extern "C" void iw_mdns_on_answer(struct mdns_answer *ans, const char *varpart,
+                                  int varlen, int flags, void *arg) {
+    char domain[96];
+    (void)flags;
+    (void)arg;
+    if (iw_mdns_decode_name(ans->info.domain.name, (int)ans->info.domain.length,
+                            domain, sizeof domain) < 0)
+        return;
+    iw_mdns_answer(&g_disc, (int)ans->info.type, domain,
+                   (const uint8_t *)varpart, varlen, g_discTls);
+}
 
 #include "iwcore/bandpaper.hpp"
 #include "iwcore/imagewriter.hpp"
@@ -289,8 +309,52 @@ void net_apply_dns(void) {
     cyw43_arch_lwip_end();
 }
 
+/* The search socket is created by mdns_resp_init, and the response
+ * handler dereferences the host struct, so the netif must be added
+ * before a browse. No service is registered: the card answers
+ * iw-pico.local and does not advertise a printer. */
+static bool g_mdnsInited = false;
+
+/* Auto-discover once the link has been up for a few seconds and no
+ * queue is saved. IDLE -> WAIT (settle) -> DONE. Clearing the URI, or
+ * the link dropping, arms it again. */
+enum { DISC_IDLE = 0, DISC_WAIT = 1, DISC_DONE = 2 };
+static int g_discAuto = DISC_IDLE;
+static int g_uriWasSet = 0;
+static absolute_time_t g_discAutoAt;
+void discover_autostart(void);
+
+void mdns_on_link(void) {
+    int active;
+    if (!netif_default)
+        return;
+    cyw43_arch_lwip_begin();
+    if (!g_mdnsInited) {
+        mdns_resp_init();
+        g_mdnsInited = true;
+    }
+    active = mdns_resp_netif_active(netif_default);
+    if (!active) {
+        err_t e = mdns_resp_add_netif(netif_default, "iw-pico");
+        if (e != ERR_OK)
+            printf("mdns: add_netif failed (%d)\r\n", (int)e);
+    }
+    cyw43_arch_lwip_end();
+}
+
+void mdns_off_link(void) {
+    if (!g_mdnsInited || !netif_default)
+        return;
+    cyw43_arch_lwip_begin();
+    if (mdns_resp_netif_active(netif_default))
+        mdns_resp_remove_netif(netif_default);
+    cyw43_arch_lwip_end();
+}
+
 void net_down_msg(const char *why) {
     printf("net: %s; retrying\r\n", why);
+    g_discAuto = DISC_IDLE;
+    mdns_off_link();
     iw_lwip_close_all();   // no pcb may outlive the netif
     g_staticApplied = false;
     net_schedule_retry();
@@ -388,6 +452,7 @@ void net_tick(void) {
         net_apply_dns();  /* static: gateway fallback; set: operator choice */
         if (iw_lwip_net_ready()) {
             g_netState = NET_UP;
+            mdns_on_link();
             const ip4_addr_t *a = netif_ip4_addr(netif_default);
             printf("net: up %d.%d.%d.%d\r\n", (int)ip4_addr1(a),
                    (int)ip4_addr2(a), (int)ip4_addr3(a), (int)ip4_addr4(a));
@@ -404,6 +469,8 @@ void net_tick(void) {
         net_apply_dns();
         if (ls != CYW43_LINK_UP || !iw_lwip_net_ready())
             net_down_msg("link lost");
+        else
+            discover_autostart();
         break;
     }
 }
@@ -1249,12 +1316,307 @@ void tls_autodetect(bool idle) {
     iw_lwip_release(t);
 }
 
+/* One service at a time, so a request slot stays free. Replies land in
+ * g_disc from the lwIP callback while this pumps the Apple II. */
+void mdns_browse(const char *service, int tls) {
+    u8_t id = 0;
+    err_t e;
+    absolute_time_t until;
+    g_discTls = tls;
+    cyw43_arch_lwip_begin();
+    e = mdns_search_service(NULL, service, DNSSD_PROTO_TCP, netif_default,
+                            iw_mdns_on_answer, nullptr, &id);
+    cyw43_arch_lwip_end();
+    if (e != ERR_OK) {
+        printf("mdns: search %s failed (%d)\r\n", service, (int)e);
+        return;
+    }
+    until = make_timeout_time_ms(3000);
+    while (!time_reached(until)) {
+        watchdog_update();
+        sleep_ms(20);
+        wait_hook();
+    }
+    cyw43_arch_lwip_begin();
+    mdns_search_stop(id);
+    cyw43_arch_lwip_end();
+}
+
+struct FindHit {
+    char uri[128];
+    char model[64];
+    char formats[96];
+    char pwg[64];
+    int ok;
+};
+
+static FindHit g_hit;
+
+/* Probe port 631 the way `ipp find` does. preferTls keeps an ipps queue
+ * when the printer advertised one. g_hit holds the attributes. */
+bool ipp_find_at(const char *ip, int preferTls, char *err, size_t errCap) {
+    static const char *kPaths[] = {"/ipp/print", "/ipp/printer", "/ipp", "/"};
+    static uint8_t capBody[IW_IPP_CAPTURE_MAX];
+    static iw_ipp_attrs attrs;
+    iw_transport *t;
+    memset(&g_hit, 0, sizeof g_hit);
+    if (err && errCap)
+        err[0] = '\0';
+    t = iw_lwip_acquire();
+    if (!t) {
+        if (err)
+            snprintf(err, errCap, "find: transport busy");
+        return false;
+    }
+    for (const char *path : kPaths) {
+        char probeUri[192];
+        char chosen[128];
+        snprintf(probeUri, sizeof probeUri, "ipp://%s:631%s", ip, path);
+        ProbeOut o{};
+        o.body = capBody;
+        o.bodyCap = sizeof capBody;
+        ipp_probe(t, false, ip, 631, path, probeUri, &o);
+        if (o.step == PS_CONNECT_FAIL) {
+            if (err)
+                snprintf(err, errCap, "find: connect %s:631 failed (%d)", ip,
+                         (int)o.connectErr);
+            break;
+        }
+        if (o.step == PS_REPLY && o.r.status == 426) {
+            snprintf(probeUri, sizeof probeUri, "ipps://%s:631%s", ip, path);
+            o = ProbeOut{};
+            o.body = capBody;
+            o.bodyCap = sizeof capBody;
+            ipp_probe(t, true, ip, 631, path, probeUri, &o);
+        }
+        if (o.step != PS_REPLY || !o.r.ok)
+            continue;
+        iw_ipp_walk_attrs(capBody, o.bodyLen, &attrs);
+        if (!iw_ipp_pick_queue(&attrs, probeUri, chosen, sizeof chosen)) {
+            if (err)
+                snprintf(err, errCap, "find: queue URI at %s does not fit", ip);
+            break;
+        }
+        if (preferTls)
+            iw_ipp_prefer_tls(&attrs, chosen, sizeof chosen);
+        snprintf(g_hit.uri, sizeof g_hit.uri, "%s", chosen);
+        snprintf(g_hit.model, sizeof g_hit.model, "%s",
+                 attrs.model[0] ? attrs.model : "");
+        snprintf(g_hit.formats, sizeof g_hit.formats, "%s", attrs.formats);
+        snprintf(g_hit.pwg, sizeof g_hit.pwg, "%s", attrs.pwg);
+        g_hit.ok = 1;
+        break;
+    }
+    if (!g_hit.ok && err && err[0] == '\0')
+        snprintf(err, errCap, "find: no IPP queue at %s:631", ip);
+    iw_lwip_release(t);
+    return g_hit.ok != 0;
+}
+
+static int disc_count(void) {
+    int n = 0;
+    for (int i = 0; i < g_disc.n; i++) {
+        if (g_disc.slot[i].hasAddr)
+            n++;
+    }
+    return n;
+}
+
+/* nth is 0-based among slots that have an address. -1 when absent. */
+static int disc_index(int nth) {
+    int seen = 0;
+    for (int i = 0; i < g_disc.n; i++) {
+        if (!g_disc.slot[i].hasAddr)
+            continue;
+        if (seen == nth)
+            return i;
+        seen++;
+    }
+    return -1;
+}
+
+static void fmt_ip(const iw_mdns_slot *s, char *ip, size_t cap) {
+    snprintf(ip, cap, "%u.%u.%u.%u", s->addr[0], s->addr[1], s->addr[2],
+             s->addr[3]);
+}
+
+static int append_msg(char *out, size_t cap, int n, const char *fmt, ...) {
+    va_list ap;
+    if (n < 0)
+        n = 0;
+    if ((size_t)n >= cap)
+        return n;
+    va_start(ap, fmt);
+    int w = vsnprintf(out + n, cap - (size_t)n, fmt, ap);
+    va_end(ap);
+    if (w < 0)
+        return n;
+    return n + w;
+}
+
+/* Browse, collapse same-address queues onto the encrypted one, then
+ * either list or choose. which empty and no saved URI: one printer is
+ * probed with ipp find and returned; several are probed for PWG type
+ * and the one that matches color/mono is returned. which "n" probes
+ * that printer. Returns true only when uri should be saved. */
+bool console_discover(void *, const char *which, char *uri, size_t uriCap,
+                      char *out, size_t outCap) {
+    static char line[160];
+    static char ip[16];
+    int active = 0;
+    int listed;
+    int nmsg = 0;
+    int pick = 0;
+    if (!iw_lwip_net_ready()) {
+        snprintf(out, outCap, "discover: net down (%s)",
+                 g_netState == NET_CONNECTING ? "joining"
+                 : g_netState == NET_LINKED   ? "no ip"
+                                              : "off");
+        return false;
+    }
+    if (g_band.streamActive() || g_jobs.ringPending()) {
+        snprintf(out, outCap, "discover: busy (job in flight)");
+        return false;
+    }
+    g_jobs.release();
+    mdns_on_link();
+    cyw43_arch_lwip_begin();
+    active = netif_default && mdns_resp_netif_active(netif_default);
+    cyw43_arch_lwip_end();
+    if (!active) {
+        snprintf(out, outCap, "discover: mDNS did not start");
+        return false;
+    }
+    iw_mdns_table_clear(&g_disc);
+    mdns_browse("_ipp", 0);
+    mdns_browse("_ipps", 1);
+    iw_mdns_collapse(&g_disc);
+    listed = disc_count();
+
+    if (which && which[0]) {
+        int slot;
+        char title[40];
+        char err[160];
+        for (const char *p = which; *p >= '0' && *p <= '9'; p++)
+            pick = pick * 10 + (*p - '0');
+        slot = disc_index(pick - 1);
+        if (slot < 0) {
+            snprintf(out, outCap, "discover: no printer %d", pick);
+            return false;
+        }
+        fmt_ip(&g_disc.slot[slot], ip, sizeof ip);
+        if (!ipp_find_at(ip, g_disc.slot[slot].tls, err, sizeof err) ||
+            strlen(g_hit.uri) >= uriCap) {
+            snprintf(out, outCap, "%s", err[0] ? err : "discover: find failed");
+            return false;
+        }
+        snprintf(uri, uriCap, "%s", g_hit.uri);
+        iw_mdns_title(&g_disc.slot[slot], title, sizeof title);
+        snprintf(out, outCap, "discover: %s\nfind: %s\n%s",
+                 title[0] ? title : ip,
+                 g_hit.model[0] ? g_hit.model : "(unknown model)", g_hit.uri);
+        return true;
+    }
+
+    if (listed == 0) {
+        snprintf(out, outCap,
+                 "discover: no printers. guest networks often block "
+                 "multicast; try ipp find <ip>");
+        return false;
+    }
+
+    /* A queue is already saved: show the collapsed list and leave it. */
+    if (g_cfg.ipp_uri[0]) {
+        int shown = 0;
+        nmsg = snprintf(out, outCap, "discover: %d (printer already set)",
+                        listed);
+        for (int i = 0; i < listed; i++) {
+            int slot = disc_index(i);
+            char title[40];
+            if (slot < 0 || !iw_mdns_uri(&g_disc.slot[slot], line, sizeof line))
+                continue;
+            shown++;
+            iw_mdns_title(&g_disc.slot[slot], title, sizeof title);
+            nmsg = append_msg(out, outCap, nmsg, "\n%d %s\n  %s", shown,
+                              title[0] ? title : "printer", line);
+        }
+        return false;
+    }
+
+    if (listed == 1) {
+        int slot = disc_index(0);
+        char title[40];
+        char err[160];
+        fmt_ip(&g_disc.slot[slot], ip, sizeof ip);
+        iw_mdns_title(&g_disc.slot[slot], title, sizeof title);
+        if (!ipp_find_at(ip, g_disc.slot[slot].tls, err, sizeof err) ||
+            strlen(g_hit.uri) >= uriCap) {
+            snprintf(out, outCap, "discover: %s\n%s", title[0] ? title : ip,
+                     err[0] ? err : "find failed");
+            return false;
+        }
+        snprintf(uri, uriCap, "%s", g_hit.uri);
+        nmsg = snprintf(out, outCap, "discover: %s\nfind: %s\n%s",
+                        title[0] ? title : ip,
+                        g_hit.model[0] ? g_hit.model : "(unknown model)",
+                        g_hit.uri);
+        if (g_hit.pwg[0])
+            append_msg(out, outCap, nmsg, "\npwg: %s", g_hit.pwg);
+        return true;
+    }
+
+    /* Several printers: probe each, then match gray-only or color. */
+    {
+        int kinds[IW_MDNS_SLOTS];
+        int chosen;
+        int wantColor = g_cfg.color_mode != 0;
+        char err[80];
+        line[0] = '\0';
+        nmsg = snprintf(out, outCap, "discover: %d printers, %s", listed,
+                        wantColor ? "color" : "mono");
+        for (int i = 0; i < listed && i < IW_MDNS_SLOTS; i++) {
+            int slot = disc_index(i);
+            char title[40];
+            kinds[i] = 0;
+            if (slot < 0)
+                continue;
+            iw_mdns_title(&g_disc.slot[slot], title, sizeof title);
+            fmt_ip(&g_disc.slot[slot], ip, sizeof ip);
+            if (!ipp_find_at(ip, g_disc.slot[slot].tls, err, sizeof err)) {
+                nmsg = append_msg(out, outCap, nmsg, "\n%d %s\n  %s", i + 1,
+                                  title[0] ? title : ip, err);
+                continue;
+            }
+            kinds[i] = iw_ipp_pwg_kind(g_hit.pwg);
+            nmsg = append_msg(out, outCap, nmsg, "\n%d %s\n  pwg: %s", i + 1,
+                              title[0] ? title : ip,
+                              g_hit.pwg[0] ? g_hit.pwg : "(none)");
+            /* g_hit is overwritten by the next probe. Keep the URI of
+             * the first printer that matches the color mode. */
+            if (iw_ipp_pick_printer(kinds, i + 1, wantColor) == i &&
+                strlen(g_hit.uri) < sizeof line)
+                snprintf(line, sizeof line, "%s", g_hit.uri);
+        }
+        chosen = iw_ipp_pick_printer(kinds, listed, wantColor);
+        if (chosen < 0 || line[0] == '\0' || strlen(line) >= uriCap) {
+            append_msg(out, outCap, nmsg,
+                       "\nno %s printer; ipp discover <n> chooses one",
+                       wantColor ? "color" : "gray-only");
+            return false;
+        }
+        snprintf(uri, uriCap, "%s", line);
+        append_msg(out, outCap, nmsg, "\nsaved %d\n%s", chosen + 1, line);
+        return true;
+    }
+}
+
 /* `ipp find <ipv4>`: try the usual queue paths on port 631. The first
  * HTTP 2xx wins. A 426 retries that same path over TLS. The saved URI
  * is a printer-uri-supported value whose path is the print queue, or
  * the path that answered when the attribute is missing. */
 bool console_find(void *, const char *ip, char *uri, size_t uriCap,
                   char *out, size_t outCap) {
+    int n;
     if (!iw_lwip_net_ready()) {
         snprintf(out, outCap, "find: net down (%s)",
                  g_netState == NET_CONNECTING ? "joining"
@@ -1268,64 +1630,79 @@ bool console_find(void *, const char *ip, char *uri, size_t uriCap,
     }
     /* A kept-alive TLS session holds the RAM the probe handshake needs. */
     g_jobs.release();
-    iw_transport *t = iw_lwip_acquire();
-    if (!t) {
-        snprintf(out, outCap, "find: transport busy");
+    if (!ipp_find_at(ip, 0, out, outCap))
+        return false;
+    if (strlen(g_hit.uri) >= uriCap) {
+        snprintf(out, outCap, "find: queue URI at %s does not fit", ip);
         return false;
     }
+    snprintf(uri, uriCap, "%s", g_hit.uri);
+    n = snprintf(out, outCap, "find: %s\n%s",
+                 g_hit.model[0] ? g_hit.model : "(unknown model)", g_hit.uri);
+    if (n < 0)
+        n = 0;
+    if (g_hit.formats[0] && (size_t)n < outCap)
+        n += snprintf(out + n, outCap - (size_t)n, "\nformats: %s",
+                      g_hit.formats);
+    if (g_hit.pwg[0] && n > 0 && (size_t)n < outCap)
+        snprintf(out + n, outCap - (size_t)n, "\npwg: %s", g_hit.pwg);
+    return true;
+}
 
-    static const char *kPaths[] = {"/ipp/print", "/ipp/printer", "/ipp", "/"};
-    static uint8_t capBody[IW_IPP_CAPTURE_MAX];
-    static iw_ipp_attrs attrs;
-    bool saved = false;
-
-    for (const char *path : kPaths) {
-        char probeUri[192];
-        snprintf(probeUri, sizeof probeUri, "ipp://%s:631%s", ip, path);
-        ProbeOut o{};
-        o.body = capBody;
-        o.bodyCap = sizeof capBody;
-        ipp_probe(t, false, ip, 631, path, probeUri, &o);
-        if (o.step == PS_CONNECT_FAIL) {
-            snprintf(out, outCap, "find: connect %s:631 failed (%d)", ip,
-                     (int)o.connectErr);
-            break;
-        }
-        if (o.step == PS_REPLY && o.r.status == 426) {
-            snprintf(probeUri, sizeof probeUri, "ipps://%s:631%s", ip, path);
-            o = ProbeOut{};
-            o.body = capBody;
-            o.bodyCap = sizeof capBody;
-            ipp_probe(t, true, ip, 631, path, probeUri, &o);
-        }
-        if (o.step != PS_REPLY || !o.r.ok)
-            continue;
-
-        iw_ipp_walk_attrs(capBody, o.bodyLen, &attrs);
-        char chosen[128];
-        if (!iw_ipp_pick_queue(&attrs, probeUri, chosen, sizeof chosen) ||
-            strlen(chosen) >= uriCap) {
-            snprintf(out, outCap, "find: queue URI at %s does not fit", ip);
-            break;
-        }
-        snprintf(uri, uriCap, "%s", chosen);
-        int n = snprintf(out, outCap, "find: %s\n%s",
-                         attrs.model[0] ? attrs.model : "(unknown model)",
-                         chosen);
-        if (n < 0)
-            n = 0;
-        if (attrs.formats[0] && (size_t)n < outCap)
-            n += snprintf(out + n, outCap - (size_t)n, "\nformats: %s",
-                          attrs.formats);
-        if (attrs.pwg[0] && n > 0 && (size_t)n < outCap)
-            snprintf(out + n, outCap - (size_t)n, "\npwg: %s", attrs.pwg);
-        saved = true;
-        break;
+/* Persist the queue chosen by an automatic browse. full=false matches
+ * a console `ipp` commit: the job stream rebinds, the radio stays up. */
+static bool commit_printer(const char *uri) {
+    iw_cfg before = g_cfg;
+    if (!uri || !uri[0] || strlen(uri) >= sizeof g_cfg.ipp_uri) {
+        printf("discover: printer URI does not fit\r\n");
+        return false;
     }
-    if (!saved && out[0] == '\0')
-        snprintf(out, outCap, "find: no IPP queue at %s:631", ip);
-    iw_lwip_release(t);
-    return saved;
+    snprintf(g_cfg.ipp_uri, sizeof g_cfg.ipp_uri, "%s", uri);
+    if (!iw_cfg_save(iw_flash_store(), &g_cfg)) {
+        g_cfg = before;
+        printf("discover: save failed\r\n");
+        return false;
+    }
+    g_uriWasSet = 1;
+    reinit_dev(false);
+    printf("ok\r\n");
+    return true;
+}
+
+void discover_autostart(void) {
+    static char uri[128];
+    static char report[512];
+    if (g_cfg.ipp_uri[0]) {
+        g_uriWasSet = 1;
+        g_discAuto = DISC_DONE;
+        return;
+    }
+    if (g_uriWasSet) {
+        /* `ipp clear` while the link is up: look again. */
+        g_uriWasSet = 0;
+        g_discAuto = DISC_IDLE;
+    }
+    if (g_discAuto == DISC_DONE)
+        return;
+    if (g_discAuto == DISC_IDLE) {
+        g_discAuto = DISC_WAIT;
+        g_discAutoAt = make_timeout_time_ms(3000);
+        return;
+    }
+    if (!time_reached(g_discAutoAt))
+        return;
+    if (g_band.streamActive() || g_jobs.ringPending())
+        return;
+    g_discAuto = DISC_DONE;
+    uri[0] = '\0';
+    report[0] = '\0';
+    if (console_discover(nullptr, "", uri, sizeof uri, report, sizeof report)) {
+        if (report[0])
+            console_puts(nullptr, report);
+        commit_printer(uri);
+    } else if (report[0]) {
+        console_puts(nullptr, report);
+    }
 }
 
 bool console_probe(void *, char *out, size_t cap) {
@@ -1469,6 +1846,8 @@ int main() {
     con.probe_ctx = nullptr;
     con.find = console_find;
     con.find_ctx = nullptr;
+    con.discover = console_discover;
+    con.discover_ctx = nullptr;
     con.sample = console_sample;
     con.sample_ctx = nullptr;
     con.scan = console_scan;

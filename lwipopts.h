@@ -21,8 +21,10 @@
 #define SYS_LIGHTWEIGHT_PROT        1
 #define LWIP_TIMERS                 1   /* driven by lwip_nosys via async_context */
 
-/* Protocols: IPv4 only, ARP/Ethernet for the cyw43 netif, UDP only for
- * DHCP + DNS, IGMP/IPv6 off. */
+/* Protocols: IPv4 only, ARP/Ethernet for the cyw43 netif, UDP for
+ * DHCP + DNS + the mDNS browse socket. IGMP is on so that socket can
+ * join 224.0.0.251. IPv6 stays off. LWIP_DNS_SUPPORT_MDNS_QUERIES stays
+ * unset: hostname lookups still go to the configured resolver. */
 #define LWIP_IPV4                   1
 #define LWIP_IPV6                   0
 #define LWIP_ARP                    1
@@ -33,7 +35,14 @@
 #define LWIP_TCP                    1
 #define LWIP_DHCP                   1
 #define LWIP_DNS                    1
-#define LWIP_IGMP                   0
+#define LWIP_IGMP                   1
+/* Responder is on so mdns_search_service can run. We do not register a
+ * service: the card answers iw-pico.local and does not advertise IPP.
+ * MDNS_MAX_SERVICES (1) and MDNS_MAX_REQUESTS (2) stay at the lwIP
+ * defaults; browses of _ipp and _ipps run one after another. */
+#define LWIP_MDNS_RESPONDER         1
+/* Slot where mdns_resp_add_netif stores its host struct. */
+#define LWIP_NUM_NETIF_CLIENT_DATA  1
 #define LWIP_AUTOIP                 0
 #define LWIP_ACD                    0
 /* lwIP 2.2 defaults this to LWIP_DHCP, which drags in the ACD module for
@@ -55,7 +64,8 @@
 #define MEMP_NUM_NETCONN            0
 #define MEMP_NUM_TCPIP_MSG_API      0
 #define MEMP_NUM_TCPIP_MSG_INPKT    0
-#define MEMP_NUM_SYS_TIMEOUT        8
+/* DHCP, DNS, IGMP and the mDNS probe each take a timeout slot. */
+#define MEMP_NUM_SYS_TIMEOUT        12
 
 /* TCP: one bulk upload + one short probe.  Send buffer sized to cover the
  * 8 KB JobStream scratch in one call plus headroom for in-flight segments;
@@ -71,7 +81,8 @@
 #define MEMP_NUM_TCP_PCB            3
 #define MEMP_NUM_TCP_PCB_LISTEN     1
 #define MEMP_NUM_TCP_SEG            32
-#define MEMP_NUM_UDP_PCB            4
+/* DHCP, DNS, and the mDNS PCB (port 5353). */
+#define MEMP_NUM_UDP_PCB            5
 #define IP_REASSEMBLY               0
 #define IP_FRAG                     0
 

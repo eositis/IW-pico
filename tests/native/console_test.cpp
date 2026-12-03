@@ -258,6 +258,7 @@ int main() {
     CHECK(!h.exec("help"));
     CHECK(h.said("cmds:"));
     CHECK(h.said("ipp find"));
+    CHECK(h.said("ipp discover"));
 
     // ipp find: validated here, probed by the firmware hook.
     CHECK(!h.exec("ipp find"));
@@ -291,6 +292,37 @@ int main() {
         CHECK(!h.exec("ipp find 10.0.0.9"));
         CHECK(h.said("no IPP queue"));
         CHECK(!strcmp(h.cfg.ipp_uri, saved));  // failed probe does not save
+    }
+
+    // ipp discover: listed here, browsed by the firmware hook.
+    CHECK(!h.exec("ipp discover 1 extra"));
+    CHECK(h.said("usage: ipp discover"));
+    CHECK(!h.exec("ipp discover 0"));
+    CHECK(h.said("usage: ipp discover"));
+    CHECK(!h.exec("ipp discover"));
+    CHECK(h.said("not available"));
+    CHECK(!strcmp(h.cfg.ipp_uri, "ipp://192.168.0.243:631/ipp/print"));
+    {
+        h.con.discover = [](void *, const char *which, char *uri, size_t cap,
+                            char *out, size_t outCap) -> bool {
+            if (!which[0]) {
+                snprintf(out, outCap,
+                         "discover: 1\n1 EPSON ET-4850\n  ipp://192.168.0.243:631/ipp/print");
+                return false;
+            }
+            snprintf(uri, cap, "%s", "ipp://192.168.0.243:631/ipp/print");
+            snprintf(out, outCap, "discover: EPSON ET-4850");
+            return which[0] == '1';
+        };
+        h.clearFlags();
+        CHECK(!h.exec("ipp discover"));
+        CHECK(h.said("discover: 1"));
+        CHECK(!strcmp(h.cfg.ipp_uri, "ipp://192.168.0.243:631/ipp/print"));
+        CHECK(h.exec("ipp discover 1"));
+        CHECK(h.said("discover: EPSON ET-4850"));
+        CHECK(h.said("ok"));
+        CHECK(!strcmp(h.cfg.ipp_uri, "ipp://192.168.0.243:631/ipp/print"));
+        CHECK(h.fullFlags.size() == 1 && !h.fullFlags[0]);
     }
 
     // 14. store failure rolls the config back to the previous value

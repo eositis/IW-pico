@@ -10,12 +10,11 @@
  *   ssid <name...> | ssid clear          rest-of-line argument
  *   password <secret...> | password clear
  *   country XX
- *   ipp <uri...> | ipp clear
+ *   ipp <uri...> | ipp clear | ipp find <ipv4>
  *   net dhcp | net static A B C | net
  *   page letter | page a4
  *   dpi <72..1440>              300 default and recommended
- *   color mono | color color
- *   pwgcolor auto | gray8 | gray1 | srgb24   (gray1 = alias of gray8)
+ *   color mono | color color   (mono = gray raster, color = srgb24)
  *   autolf on | off
  *   idle <0..3600 seconds, 0 = never flush>
  *   rollback <0..2048 rows, 0 = auto>
@@ -66,6 +65,11 @@ typedef struct iw_console {
      * (host builds) makes test/sample report "not available". */
     bool (*probe)(void *ctx, char *out, size_t cap);   /* `test`   */
     void *probe_ctx;
+    /* `ipp find <ipv4>`. On success write the URI to save (cap 128) and
+     * a short report of model / formats into out. NULL on host builds. */
+    bool (*find)(void *ctx, const char *ip, char *uri, size_t uriCap,
+                 char *out, size_t outCap);
+    void *find_ctx;
     bool (*sample)(void *ctx, char *out, size_t cap);  /* `sample` */
     void *sample_ctx;
     /* `scan`: active 2.4 GHz survey, one report per distinct AP.  May

@@ -180,18 +180,18 @@ int main() {
     CHECK(h.fullFlags.size() == 1 && h.fullFlags[0]);  // full == true
     CHECK(iw_cfg_load(&h.f, &back) && back.dpi == 360);
 
-    // 9. page / color / pwgcolor / autolf
+    // 9. page / color / autolf. color sets the raster; pwgcolor is gone.
     CHECK(h.exec("page a4"));
     CHECK(h.cfg.page_size == 1);
     CHECK(!h.exec("page tabloid"));
     CHECK(h.said("usage"));
     CHECK(h.cfg.page_size == 1);
     CHECK(h.exec("color color"));
-    CHECK(h.cfg.color_mode == 1);
-    CHECK(h.exec("pwgcolor srgb24"));
-    CHECK(h.cfg.pwg_color == 2);
-    CHECK(!h.exec("pwgcolor rgb"));
-    CHECK(h.said("usage") && h.cfg.pwg_color == 2);
+    CHECK(h.cfg.color_mode == 1 && h.cfg.pwg_color == 2);
+    CHECK(h.exec("color mono"));
+    CHECK(h.cfg.color_mode == 0 && h.cfg.pwg_color == 1);
+    CHECK(!h.exec("pwgcolor srgb24"));
+    CHECK(h.said("unknown") && h.cfg.color_mode == 0);
     CHECK(h.exec("autolf off"));
     CHECK(h.cfg.auto_lf == 0);
 
@@ -257,6 +257,41 @@ int main() {
     CHECK(h.said("unknown command"));
     CHECK(!h.exec("help"));
     CHECK(h.said("cmds:"));
+    CHECK(h.said("ipp find"));
+
+    // ipp find: validated here, probed by the firmware hook.
+    CHECK(!h.exec("ipp find"));
+    CHECK(h.said("usage: ipp find"));
+    CHECK(!h.exec("ipp find nope"));
+    CHECK(h.said("usage: ipp find"));
+    const char *beforeFind = "ipp://192.168.1.50:631/ipp/print";
+    CHECK(!strcmp(h.cfg.ipp_uri, beforeFind));
+    CHECK(!h.exec("ipp find 192.168.0.243"));
+    CHECK(h.said("not available"));
+    CHECK(!strcmp(h.cfg.ipp_uri, beforeFind));
+    {
+        const char *saved = "ipp://192.168.0.243:631/ipp/print";
+        h.con.find = [](void *, const char *ip, char *uri, size_t cap,
+                        char *out, size_t outCap) -> bool {
+            snprintf(uri, cap, "%s", "ipp://192.168.0.243:631/ipp/print");
+            snprintf(out, outCap, "find: EPSON ET-4850\n%s", ip);
+            return true;
+        };
+        h.clearFlags();
+        CHECK(h.exec("ipp find 192.168.0.243"));
+        CHECK(h.said("find: EPSON ET-4850"));
+        CHECK(h.said("ok"));
+        CHECK(!strcmp(h.cfg.ipp_uri, saved));
+        CHECK(h.fullFlags.size() == 1 && !h.fullFlags[0]);
+        h.con.find = [](void *, const char *, char *, size_t, char *out,
+                        size_t cap) -> bool {
+            snprintf(out, cap, "find: no IPP queue");
+            return false;
+        };
+        CHECK(!h.exec("ipp find 10.0.0.9"));
+        CHECK(h.said("no IPP queue"));
+        CHECK(!strcmp(h.cfg.ipp_uri, saved));  // failed probe does not save
+    }
 
     // 14. store failure rolls the config back to the previous value
     iw_cfg before = h.cfg;

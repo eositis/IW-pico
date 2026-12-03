@@ -60,13 +60,32 @@ typedef struct iw_cfg {
     uint8_t page_size;    /* 0 = Letter, 1 = A4                         */
     uint16_t dpi;         /* 72..1440; default 300 (EPSON-proven)     */
     uint8_t color_mode;   /* 0 = mono, 1 = color                        */
-    uint8_t pwg_color;    /* 0 = auto, 1 = sgray8, 2 = srgb24           */
+    uint8_t pwg_color;    /* 0 = follow color_mode, 1 = sgray8, 2 = srgb24 */
     uint8_t auto_lf;      /* auto line feed after CR (DIP SW1-7)        */
     uint16_t idle_flush_s;/* flush a partial page after N idle seconds  */
     uint16_t rollback_rows; /* 0 = auto                                 */
 } iw_cfg;
 
 void iw_cfg_default(iw_cfg *c);
+
+/* The raster follows the color mode. Mono is 8-bit gray; color is srgb24.
+ * A stored 0 is the old "auto" value and means the same thing, so a
+ * config saved before the two commands were tied still prints color
+ * after `color color`. */
+static inline uint8_t iw_cfg_pwg_for_color(uint8_t color_mode) {
+    return color_mode ? 2u : 1u;
+}
+
+static inline void iw_cfg_set_color_mode(iw_cfg *c, uint8_t color_mode) {
+    c->color_mode = color_mode ? 1u : 0u;
+    c->pwg_color = iw_cfg_pwg_for_color(c->color_mode);
+}
+
+static inline uint8_t iw_cfg_effective_pwg(const iw_cfg *c) {
+    if (c->pwg_color == 1u || c->pwg_color == 2u)
+        return c->pwg_color;
+    return iw_cfg_pwg_for_color(c->color_mode);
+}
 
 /* Field-wise equality (struct padding must never participate). */
 bool iw_cfg_eq(const iw_cfg *a, const iw_cfg *b);

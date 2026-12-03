@@ -34,6 +34,7 @@ namespace {
 struct Fake {
     iw_transport t;
     int connects = 0;
+    int failConnects = 0;         // next N connect() calls fail
     int lastTls = -1;
     bool open = false;
     bool peerClosed = false;      // printer FIN'd the idle connection
@@ -41,7 +42,43 @@ struct Fake {
     std::string allWire;          // bytes written over all connections
     size_t respSent = 0;
     std::string resp;
+    int processingLeft = 0;       // queries that should answer "processing"
+    std::string stateResp;
+    size_t stateSent = 0;
+    size_t stateBuiltAt = static_cast<size_t>(-1);
 };
+
+std::string stateReply(int state) {
+    std::string body;
+    auto u8 = [&](unsigned v) { body.push_back(static_cast<char>(v)); };
+    auto u16 = [&](unsigned v) { u8(v >> 8); u8(v); };
+    auto u32 = [&](unsigned v) { u16(v >> 16); u16(v); };
+    auto attr = [&](unsigned tag, const char *name, const char *val) {
+        u8(tag);
+        u16(static_cast<unsigned>(strlen(name)));
+        body.append(name);
+        u16(static_cast<unsigned>(strlen(val)));
+        body.append(val);
+    };
+    u16(0x0101);
+    u16(0x0000);
+    u32(1);
+    u8(0x01);
+    attr(0x47, "attributes-charset", "utf-8");
+    attr(0x48, "attributes-natural-language", "en");
+    u8(0x04);
+    u8(0x23);
+    u16(13);
+    body.append("printer-state");
+    u16(4);
+    u32(static_cast<unsigned>(state));
+    u8(0x03);
+    std::string msg =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: " +
+        std::to_string(body.size()) + "\r\n\r\n";
+    msg.append(body);
+    return msg;
+}
 
 // HTTP 200 + IPP successful-ok (version 1.1, status 0, reqid 1, end tag).
 const char kBody[9] = {1, 1, 0, 0, 0, 0, 0, 1, 3};
@@ -51,11 +88,17 @@ Fake *F(iw_transport *t) { return static_cast<Fake *>(t->ctx); }
 iw_err f_connect(iw_transport *t, const char *, uint16_t) {
     Fake *f = F(t);
     f->connects++;
+    if (f->failConnects > 0) {
+        f->failConnects--;
+        return IW_ECONN;
+    }
     f->lastTls = t->tls;
     f->open = true;
     f->peerClosed = false;
     f->wire.clear();
     f->respSent = 0;
+    f->stateSent = 0;
+    f->stateBuiltAt = static_cast<size_t>(-1);
     return IW_OK;
 }
 size_t f_space(iw_transport *) { return 4096; }
@@ -67,12 +110,44 @@ iw_err f_write(iw_transport *t, const uint8_t *d, size_t n) {
     f->allWire.append(reinterpret_cast<const char *>(d), n);
     return IW_OK;
 }
+int pwgCount(const Fake *f) {
+    int n = 0;
+    size_t p = 0;
+    while ((p = f->allWire.find("image/pwg-raster", p)) != std::string::npos) {
+        n++;
+        p++;
+    }
+    return n;
+}
+
 int f_read(iw_transport *t, uint8_t *buf, size_t cap) {
     Fake *f = F(t);
     if (!f->open)
         return IW_ECONN;
     if (f->peerClosed)
         return 0;
+    // Get-Printer-Attributes: answer printer-state, and do it before the
+    // print-job path below, which waits for the PWG terminating chunk.
+    bool query = f->wire.find("printer-state") != std::string::npos &&
+                 f->wire.find("image/pwg-raster") == std::string::npos;
+    if (query) {
+        if (f->stateBuiltAt != f->wire.size()) {
+            int st = f->processingLeft > 0 ? 4 : 3;
+            if (f->processingLeft > 0)
+                f->processingLeft--;
+            f->stateResp = stateReply(st);
+            f->stateSent = 0;
+            f->stateBuiltAt = f->wire.size();
+        }
+        if (f->stateSent >= f->stateResp.size())
+            return IW_EAGAIN;
+        size_t n = f->stateResp.size() - f->stateSent;
+        if (n > cap)
+            n = cap;
+        memcpy(buf, f->stateResp.data() + f->stateSent, n);
+        f->stateSent += n;
+        return static_cast<int>(n);
+    }
     // The reply exists only once the request's terminating chunk is in.
     if (f->wire.size() < 5 ||
         f->wire.compare(f->wire.size() - 5, 5, "0\r\n\r\n") != 0)
@@ -211,6 +286,76 @@ int main() {
     CHECK(f.lastTls == 1);
     CHECK(f.allWire.find("ipps://192.168.0.243/ipp/print") !=
           std::string::npos);
+
+    // A connect that fails before any row is sent must be retried, not
+    // counted as a dropped page.
+    {
+        JobStream jsFail;
+        CHECK(jsFail.begin(&f.t, "ipp://192.168.0.243/ipp/print", ring,
+                           sizeof ring, scratch, sizeof scratch));
+        int baseConn = f.connects;
+        f.failConnects = 2;
+        CHECK(onePage(jsFail, band, geom, iw) == JobStream::R_DONE);
+        CHECK(jsFail.pagesSent() == 1);
+        CHECK(jsFail.pagesFailed() == 0);
+        CHECK(f.connects == baseConn + 3);  // two failures, then the page
+    }
+
+    // Firmware clock: the printer reports "processing" once after page 1.
+    // Page 2's raster must not be offered until a later poll says idle,
+    // and each page carries its own job-name.
+    {
+        JobStream js3;
+        CHECK(js3.begin(&f.t, "ipp://192.168.0.243/ipp/print", ring, sizeof ring,
+                        scratch, sizeof scratch));
+        f.allWire.clear();
+        f.wire.clear();
+        f.processingLeft = 1;
+        f.failConnects = 0;
+        int64_t clock = 10000000;
+        auto pump = [&](JobStream &js) -> JobStream::Result {
+            for (long guard = 0; guard < 2000000; guard++) {
+                JobStream::Result r = js.page(&band, geom, nullptr, clock);
+                if (r == JobStream::R_DONE || r == JobStream::R_DROP)
+                    return r;
+                if (f.wire.find("printer-state") != std::string::npos &&
+                    f.wire.find("image/pwg-raster") == std::string::npos)
+                    clock += 1000000;
+            }
+            return JobStream::R_AGAIN;
+        };
+        const char *txt = "page line\r\n";
+        iw.write(reinterpret_cast<const uint8_t *>(txt), strlen(txt));
+        iw.finish();
+        band.finish();
+        CHECK(pump(js3) == JobStream::R_DONE);
+        CHECK(pwgCount(&f) == 1);
+        CHECK(f.allWire.find("iw-1") != std::string::npos);
+        int connectsAfterFirst = f.connects;
+
+        iw.write(reinterpret_cast<const uint8_t *>(txt), strlen(txt));
+        iw.finish();
+        band.finish();
+        bool heldWhileBusy = false;
+        JobStream::Result r2 = JobStream::R_AGAIN;
+        for (long guard = 0; guard < 2000000 && r2 == JobStream::R_AGAIN;
+             guard++) {
+            r2 = js3.page(&band, geom, nullptr, clock);
+            if (f.processingLeft == 0 && pwgCount(&f) == 1 &&
+                f.wire.find("printer-state") != std::string::npos &&
+                f.wire.find("image/pwg-raster") == std::string::npos)
+                heldWhileBusy = true;
+            if (f.wire.find("printer-state") != std::string::npos &&
+                f.wire.find("image/pwg-raster") == std::string::npos)
+                clock += 1000000;
+        }
+        CHECK(heldWhileBusy);
+        CHECK(r2 == JobStream::R_DONE);
+        CHECK(pwgCount(&f) == 2);
+        CHECK(f.connects > connectsAfterFirst);
+        CHECK(f.allWire.find("iw-2") != std::string::npos);
+        CHECK(js3.pagesSent() == 2 && js3.pagesFailed() == 0);
+    }
 
     if (failures == 0)
         printf("jobstream_tls_test: all passed\n");

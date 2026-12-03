@@ -135,14 +135,19 @@ extern "C" iw_err iw_http_resp_byte(iw_http_resp *r, uint8_t b0) {
     }
     char b = static_cast<char>((b0 >= 'A' && b0 <= 'Z') ? b0 + 32 : b0);
 
-    // Capture the IPP operation-status-code (body bytes 2..3): CUPS and
-    // the EPSON both reply HTTP 200 for jobs the IPP layer rejected, so
-    // the HTTP status alone can hide a 0x04xx failure.
-    if ((r->state == RS_BODY || r->state == RS_CHUNK_DATA) && r->left > 0 &&
-        r->bodySeen < 4) {
-        if (r->bodySeen == 2) r->ippStatus = static_cast<uint16_t>(b0 << 8);
-        if (r->bodySeen == 3) r->ippStatus |= b0;
-        r->bodySeen++;
+    // Payload byte of an identity body or a chunk. Capture the IPP
+    // operation-status-code (body bytes 2..3): CUPS and the EPSON both
+    // reply HTTP 200 for jobs the IPP layer rejected, so the HTTP status
+    // alone can hide a 0x04xx failure. An optional grab buffer keeps the
+    // same bytes for `ipp find`; the job stream leaves it NULL.
+    if ((r->state == RS_BODY || r->state == RS_CHUNK_DATA) && r->left > 0) {
+        if (r->capture && r->captureLen < r->captureMax)
+            r->capture[r->captureLen++] = b0;
+        if (r->bodySeen < 4) {
+            if (r->bodySeen == 2) r->ippStatus = static_cast<uint16_t>(b0 << 8);
+            if (r->bodySeen == 3) r->ippStatus |= b0;
+            r->bodySeen++;
+        }
     }
 
     switch (r->state) {
@@ -343,4 +348,139 @@ extern "C" iw_err iw_http_resp_byte(iw_http_resp *r, uint8_t b0) {
         default:
             return IW_OK;
     }
+}
+
+namespace {
+
+bool nameIs(const char *name, int nlen, const char *lit) {
+    size_t L = std::strlen(lit);
+    return nlen == static_cast<int>(L) && std::memcmp(name, lit, L) == 0;
+}
+
+void appendText(char *dst, size_t cap, const uint8_t *v, size_t n) {
+    if (!dst || cap == 0)
+        return;
+    size_t len = std::strlen(dst);
+    if (len > 0) {
+        if (len + 2 >= cap)
+            return;
+        dst[len++] = ',';
+        dst[len++] = ' ';
+        dst[len] = '\0';
+    }
+    for (size_t i = 0; i < n && len + 1 < cap; i++) {
+        unsigned char c = v[i];
+        if (c < 32 || c > 126)
+            c = '?';
+        dst[len++] = static_cast<char>(c);
+    }
+    dst[len] = '\0';
+}
+
+// A queue path, not the printer-object path: "/ipp/print" matches,
+// "/ipp/printer" does not.
+bool pathHasPrint(const char *uri) {
+    const char *scheme = std::strstr(uri, "://");
+    const char *path = scheme ? std::strchr(scheme + 3, '/') : std::strchr(uri, '/');
+    if (!path)
+        return false;
+    for (const char *s = path; (s = std::strstr(s, "/print")) != nullptr; s++) {
+        char c = s[6];
+        if (c == '\0' || c == '/' || c == '?')
+            return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+extern "C" bool iw_ipp_walk_attrs(const uint8_t *body, size_t len,
+                                  iw_ipp_attrs *out) {
+    if (!out)
+        return false;
+    std::memset(out, 0, sizeof *out);
+    if (!body)
+        return false;
+    size_t lim = len < IW_IPP_CAPTURE_MAX ? len : IW_IPP_CAPTURE_MAX;
+    if (lim < 8)
+        return false;
+
+    char name[64];
+    int nameLen = 0;
+    size_t i = 8;  // version, status, request-id
+    while (i < lim) {
+        uint8_t tag = body[i++];
+        if (tag < 0x10) {
+            if (tag == 0x03)
+                break;  // end-of-attributes
+            nameLen = 0;
+            continue;
+        }
+        if (i + 2 > lim)
+            break;
+        unsigned nlen = (static_cast<unsigned>(body[i]) << 8) | body[i + 1];
+        i += 2;
+        if (i + nlen > lim)
+            break;
+        if (nlen > 0) {
+            int keep = nlen < 63 ? static_cast<int>(nlen) : 63;
+            std::memcpy(name, body + i, static_cast<size_t>(keep));
+            name[keep] = '\0';
+            nameLen = keep;
+        }
+        i += nlen;
+        if (i + 2 > lim)
+            break;
+        unsigned vlen = (static_cast<unsigned>(body[i]) << 8) | body[i + 1];
+        i += 2;
+        if (i + vlen > lim)
+            break;
+        const uint8_t *val = body + i;
+        i += vlen;
+        // String-ish value tags (text, name, keyword, uri, mime, charset).
+        if (tag < 0x40 || tag > 0x5F || vlen == 0 || nameLen == 0)
+            continue;
+        if (nameIs(name, nameLen, "printer-uri-supported")) {
+            if (out->nuri < IW_IPP_URI_MAX && vlen < 128) {
+                std::memcpy(out->uri[out->nuri], val, vlen);
+                out->uri[out->nuri][vlen] = '\0';
+                out->nuri++;
+            }
+        } else if (nameIs(name, nameLen, "printer-make-and-model")) {
+            if (out->model[0] == '\0')
+                appendText(out->model, sizeof out->model, val, vlen);
+        } else if (nameIs(name, nameLen, "document-format-supported")) {
+            appendText(out->formats, sizeof out->formats, val, vlen);
+        } else if (nameIs(name, nameLen, "pwg-raster-document-type-supported")) {
+            appendText(out->pwg, sizeof out->pwg, val, vlen);
+        }
+    }
+    return true;
+}
+
+extern "C" bool iw_ipp_pick_queue(const iw_ipp_attrs *attrs,
+                                  const char *fallback, char *out, size_t cap) {
+    if (!out || cap == 0)
+        return false;
+    out[0] = '\0';
+    const char *chosen = nullptr;
+    if (attrs) {
+        for (int i = 0; i < attrs->nuri; i++) {
+            if (pathHasPrint(attrs->uri[i])) {
+                chosen = attrs->uri[i];
+                break;
+            }
+        }
+        if (!chosen && attrs->nuri > 0)
+            chosen = attrs->uri[0];
+    }
+    if (!chosen || !chosen[0])
+        chosen = fallback;
+    if (!chosen || !chosen[0])
+        return false;
+    size_t n = std::strlen(chosen);
+    if (n >= cap)
+        return false;
+    std::memcpy(out, chosen, n + 1);
+    return true;
 }

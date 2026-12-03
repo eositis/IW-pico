@@ -147,6 +147,111 @@ int main() {
         CHECK(run(bad, &r2));
         CHECK(r2.complete && r2.ok);  // HTTP lies...
         CHECK(r2.ippStatus == 0x0408);  // ...the IPP body does not
+
+        /* Chunk framing stays out of the capture buffer. */
+        uint8_t grab[64];
+        const uint8_t ippBody[9] = {0x01, 0x01, 0x00, 0x00, 0x00,
+                                    0x00, 0x00, 0x01, 0x03};
+        iw_http_resp r3{};
+        iw_http_resp_init(&r3);
+        r3.capture = grab;
+        r3.captureMax = sizeof grab;
+        bool capOk = true;
+        for (uint8_t b : okv)
+            if (iw_http_resp_byte(&r3, b) != IW_OK)
+                capOk = false;
+        CHECK(capOk);
+        CHECK(r3.complete && r3.captureLen == 9);
+        CHECK(std::memcmp(grab, ippBody, 9) == 0);
+    }
+
+    /* ipp find: attribute walk + queue picker, no sockets. */
+    {
+        struct Bld {
+            std::vector<uint8_t> b;
+            void u8(unsigned v) { b.push_back(static_cast<uint8_t>(v)); }
+            void u16(unsigned v) { u8(v >> 8); u8(v); }
+            void u32(unsigned v) { u16(v >> 16); u16(v); }
+            void hdr() { u16(0x0101); u16(0); u32(1); }
+            void attr(unsigned tag, const char *name, const char *val) {
+                u8(tag);
+                u16(static_cast<unsigned>(strlen(name)));
+                b.insert(b.end(), name, name + strlen(name));
+                u16(static_cast<unsigned>(strlen(val)));
+                b.insert(b.end(), val, val + strlen(val));
+            }
+        };
+        Bld body;
+        body.hdr();
+        body.u8(0x01);
+        body.attr(0x47, "attributes-charset", "utf-8");
+        body.u8(0x04);
+        body.attr(0x45, "printer-uri-supported",
+                  "ipp://192.168.0.243:631/ipp/printer");
+        body.attr(0x45, "", "ipp://192.168.0.243:631/ipp/print");
+        body.attr(0x42, "printer-make-and-model", "EPSON ET-4850");
+        body.attr(0x49, "document-format-supported", "image/pwg-raster");
+        body.attr(0x49, "", "image/jpeg");
+        body.attr(0x44, "pwg-raster-document-type-supported", "sgray_8");
+        body.attr(0x44, "", "srgb_8");
+        body.u8(0x03);
+
+        iw_ipp_attrs a{};
+        CHECK(iw_ipp_walk_attrs(body.b.data(), body.b.size(), &a));
+        CHECK(a.nuri == 2);
+        CHECK(!strcmp(a.uri[0], "ipp://192.168.0.243:631/ipp/printer"));
+        CHECK(!strcmp(a.uri[1], "ipp://192.168.0.243:631/ipp/print"));
+        CHECK(!strcmp(a.model, "EPSON ET-4850"));
+        CHECK(!strcmp(a.formats, "image/pwg-raster, image/jpeg"));
+        CHECK(!strcmp(a.pwg, "sgray_8, srgb_8"));
+        char chosen[128];
+        CHECK(iw_ipp_pick_queue(&a, "ipp://192.168.0.243:631/ipp/printer",
+                                chosen, sizeof chosen));
+        CHECK(!strcmp(chosen, "ipp://192.168.0.243:631/ipp/print"));
+
+        /* No queue segment: keep the first supported URI, not the fallback. */
+        a.nuri = 1;
+        CHECK(iw_ipp_pick_queue(&a, "ipp://fallback/ipp/print", chosen,
+                                sizeof chosen));
+        CHECK(!strcmp(chosen, "ipp://192.168.0.243:631/ipp/printer"));
+
+        /* Attribute absent: the path that returned 2xx. */
+        a.nuri = 0;
+        CHECK(iw_ipp_pick_queue(&a, "ipp://192.168.0.243:631/ipp", chosen,
+                                sizeof chosen));
+        CHECK(!strcmp(chosen, "ipp://192.168.0.243:631/ipp"));
+
+        /* Bytes past 2048 are not a queue, even if they name one. */
+        Bld early;
+        early.hdr();
+        early.u8(0x04);
+        early.attr(0x42, "printer-make-and-model", "EPSON ET-4850");
+        early.u8(0x41);
+        early.u16(6);
+        const char marker[] = "marker";
+        early.b.insert(early.b.end(), marker, marker + 6);
+        early.u16(2048);
+        std::vector<uint8_t> longb = early.b;
+        longb.resize(longb.size() + 2048, 'x');
+        longb.push_back(0x45);
+        longb.push_back(0);
+        longb.push_back(21);
+        const char *late = "printer-uri-supported";
+        longb.insert(longb.end(), late, late + 21);
+        const char *lateUri = "ipp://late/ipp/print";
+        longb.push_back(0);
+        longb.push_back(static_cast<uint8_t>(strlen(lateUri)));
+        longb.insert(longb.end(), lateUri, lateUri + strlen(lateUri));
+        longb.push_back(0x03);
+        iw_ipp_attrs b2{};
+        CHECK(iw_ipp_walk_attrs(longb.data(), longb.size(), &b2));
+        CHECK(b2.nuri == 0);
+        CHECK(!strcmp(b2.model, "EPSON ET-4850"));
+        CHECK(iw_ipp_pick_queue(&b2, "ipp://192.168.0.243:631/ipp/print",
+                                chosen, sizeof chosen));
+        CHECK(!strcmp(chosen, "ipp://192.168.0.243:631/ipp/print"));
+
+        CHECK(!iw_ipp_walk_attrs(body.b.data(), 4, &a));
     }
 
     if (failures) {

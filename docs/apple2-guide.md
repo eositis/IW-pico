@@ -175,30 +175,28 @@ backfeed graphics...) pass through byte-for-byte, and a partial match
 
 ## 4. Color printing
 
-The ImageWriter ribbon's 4 CMYK planes are tracked per pixel; with
-color enabled the card composites them to full-color sRGB:
+Color is the default. The card sends an sRGB raster, and `ESC K`
+selects the ribbon color at any point in the page. Black, yellow,
+magenta, cyan, and the overlapping orange, green, and purple come
+out as the composite colors you'd see on real ribbon paper. A
+black-and-white printer that accepts the color raster prints it in
+gray.
 
 ```
-color color         ← track + composite ribbon colors
-pwgcolor srgb24     ← send color raster (default: auto)
+color mono          ← black ink only, smaller and faster
+color color         ← back to color (the default)
 ```
 
-Black, yellow, magenta, cyan — and the overlapping orange/green/purple
-"double" colors — come out as the composite colors you'd see on real
-ribbon paper. With the default `pwgcolor auto`, mono pages go out as
-tiny 1-bit rasters and color pages as `srgb24`; `pwgcolor gray8`
-(alias `gray1`) forces everything including colors into grayscale
-ink, and `color mono` flattens all ink to black at render time — the
-fastest path.
-
-A good end-to-end check is any Apple II graphics demo using the ribbon
-colors (e.g. software that emits `ESC K 1..4`).
+`color mono` collapses every ribbon strike to black and sends an
+8-bit gray page. Use it when the job has no color and you want it
+to finish sooner. There is no separate raster-format setting.
 
 ## 5. Console reference
 
 ```
 help status ssid password country ipp net page dpi color
-     pwgcolor autolf idle rollback factory reboot test scan join sample trace
+     autolf idle rollback factory reboot test scan join sample trace
+     ipp find <ip>   probe that printer and save its queue
 ```
 
 | Command | Effect |
@@ -207,12 +205,12 @@ help status ssid password country ipp net page dpi color
 | `ssid <name>` / `password <psk>` | Wi-Fi credentials (`psk` alias ok) |
 | `country XX` | 2-letter ISO WLAN country code |
 | `ipp <uri>` | printer URI, `ipp://host[:port][/path]` |
+| `ipp find <ipv4>` | probe port 631 and save the queue (`/ipp/print` and the other usual paths). Prints the model and the formats the printer reported |
 | `net` / `net dhcp` / `net static ip gw mask` | IP configuration |
 | `net dns <ipv4>` / `net dns clear` | DNS resolver override (default: DHCP server, gateway when static) |
 | `page letter` / `page a4` | page size |
 | `dpi <n>` | render density: 72–1440 (default 300, the network-printer standard) |
-| `color mono` / `color color` | ribbon color tracking |
-| `pwgcolor auto` / `gray8` / `srgb24` | wire raster format (`gray1` = alias of `gray8`) |
+| `color color` / `color mono` | color raster (default) or black-only gray, which is faster |
 | `autolf on` / `off` | auto line-feed after carriage-return |
 | `idle <s>` | flush a silent page after n seconds (0–3600, 0 = never) |
 | `rollback <rows>` | backfeed window in band rows, 0–2048 (0 = auto) |
@@ -236,7 +234,7 @@ psk set
 country US
 net dhcp
 ipp ipp://192.168.1.50:631/ipp/print
-page letter  dpi 300  color mono  pwgcolor auto
+page letter  dpi 300  color color
 autolf on  idle 8s  rollback auto
 build 10 2026-12-01 01:30Z 628210c  up 312s  rx 4815  band live 41  queued 1  drop p0/i0
 net up 192.168.1.123  tls off  sent 3  failed 0  last http 200/0x0000  ring 2410
@@ -270,7 +268,7 @@ Settings are journaled to a pair of dedicated flash sectors (double
 buffering, CRC + sequence numbers; the a2pico Wi-Fi credential area is
 left untouched). Power-cycling the Apple II loses nothing: the card
 boots, rejoins the network and prints. `factory` erases the journal;
-defaults: Letter, 300 dpi, mono, auto, auto-LF on, 8 s idle, DHCP,
+defaults: Letter, 300 dpi, color, auto-LF on, 8 s idle, DHCP,
 country US.
 
 Stored settings are versioned. Old (v1 and v2) records are read and
@@ -283,6 +281,10 @@ next `save` rewrites the record as v3.
 
 ## 7. Tuning
 
+* **page length**: a letter sheet keeps 64 lines of 6-per-inch text.
+  The card starts a new page there. A full 11 in form shows 64.5 lines
+  and clips the rest about 5 mm from the bottom edge, so those lines
+  never appear on the next sheet.
 * **dpi**: 300 is the default and the de-facto standard for network
   printers — most raster engines resample anything else, so 300 is
   both the sharpest and the least surprising. 240 stays available

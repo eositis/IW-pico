@@ -152,16 +152,13 @@ size_t iw_console_status_text(iw_console *c, char *out, size_t cap) {
         snprintf(rb, sizeof rb, "auto");
     int n = snprintf(out, cap,
              "ssid %s\npsk %s\ncountry %s\nnet %s%s%s%s\nipp %s\n"
-             "page %s  dpi %u  color %s  pwgcolor %s\n"
+             "page %s  dpi %u  color %s\n"
              "autolf %s  idle %us  rollback %s",
              g->ssid[0] ? g->ssid : "(unset)", g->psk[0] ? "set" : "(unset)",
              g->country, g->ip ? "static" : "dhcp", g->ip ? " " : "",
              g->ip ? ip : "", dnsTail, g->ipp_uri[0] ? g->ipp_uri : "(unset)",
              g->page_size ? "a4" : "letter", (unsigned)g->dpi,
              g->color_mode ? "color" : "mono",
-             g->pwg_color == 2   ? "srgb24"
-             : g->pwg_color == 1 ? "gray8"
-                                 : "auto",
              g->auto_lf ? "on" : "off", (unsigned)g->idle_flush_s, rb);
     if (n < 0)
         return 0;
@@ -201,8 +198,9 @@ bool iw_console_exec(iw_console *c, const char *line) {
     if (word("help")) {
         say(c,
             "cmds: help status ssid password country ipp net page dpi color\n"
-            "      pwgcolor autolf idle rollback factory reboot test scan\n"
-            "      join sample trace");
+            "      autolf idle rollback factory reboot test scan\n"
+            "      join sample trace\n"
+            "      ipp find <ip>   probe that printer and save its queue");
         say(c, "apple ii: PRINT CHR$(27);\"~S\" prints a status sheet");
         return false;
     }
@@ -258,6 +256,39 @@ bool iw_console_exec(iw_console *c, const char *line) {
         return commit(c, &before, false);
     }
     if (word("ipp")) {
+        const char *r2;
+        size_t n2 = token(rest, &r2);
+        if (n2 == 4 && !memcmp(rest, "find", 4)) {
+            const char *r3;
+            size_t n3 = token(r2, &r3);
+            uint32_t ip;
+            if (!parse_ipv4(r2, n3, &ip) || *skip_spaces(r3)) {
+                say(c, "usage: ipp find <ipv4>");
+                return false;
+            }
+            if (!c->find) {
+                say(c, "ipp find: not available in this build");
+                return false;
+            }
+            char ipstr[16];
+            fmt_ipv4(ip, ipstr, sizeof ipstr);
+            char uri[128];
+            uri[0] = '\0';
+            char out[512];
+            out[0] = '\0';
+            bool ok = c->find(c->find_ctx, ipstr, uri, sizeof uri, out,
+                              sizeof out);
+            if (out[0])
+                say(c, "%s", out);
+            if (!ok)
+                return false;
+            if (!uri_ok(uri)) {
+                say(c, "find: printer URI does not fit");
+                return false;
+            }
+            snprintf(c->cfg->ipp_uri, sizeof c->cfg->ipp_uri, "%s", uri);
+            return commit(c, &before, false);
+        }
         char arg[160];
         rest_arg(rest, arg, sizeof arg);
         if (!arg[0]) {
@@ -377,26 +408,11 @@ bool iw_console_exec(iw_console *c, const char *line) {
         char arg[8];
         rest_arg(rest, arg, sizeof arg);
         if (one_word(arg, "mono") || one_word(arg, "color")) {
-            c->cfg->color_mode = one_word(arg, "color") ? 1 : 0;
+            /* One choice sets the ribbon tracking and the raster. */
+            iw_cfg_set_color_mode(c->cfg, one_word(arg, "color") ? 1 : 0);
             return commit(c, &before, true);
         }
         say(c, "usage: color mono | color color");
-        return false;
-    }
-    if (word("pwgcolor")) {
-        char arg[8];
-        rest_arg(rest, arg, sizeof arg);
-        if (one_word(arg, "auto") || one_word(arg, "gray8") ||
-            one_word(arg, "gray1") || one_word(arg, "srgb24")) {
-            c->cfg->pwg_color = one_word(arg, "srgb24")
-                                    ? 2
-                                    : (one_word(arg, "gray8") ||
-                                       one_word(arg, "gray1"))
-                                            ? 1
-                                            : 0;
-            return commit(c, &before, true);
-        }
-        say(c, "usage: pwgcolor auto | gray8 | srgb24");
         return false;
     }
     if (word("autolf")) {

@@ -13,11 +13,15 @@
 
 /*
  * Streams closed BandPaper pages to an IPP printer, one Print-Job per
- * page (the plan's job model: the Apple II's form feed ends a job). All
- * pages share one persistent HTTP connection; on transport failure the
- * remainder of the in-flight page is drained and dropped, the connection
- * is re-established for the next page, and the streamer keeps running --
- * a dead printer must never wedge the Apple II.
+ * page (the plan's job model: the Apple II's form feed ends a job).
+ * When the caller passes a clock, a page is not started until the
+ * printer reports idle: an ET-4850 keeps one sheet in flight and
+ * replaces the single queued job, so a long listing used to come out
+ * as the first page, one page from the middle, and the last page.
+ * A connect failure before the first byte does not drop the page; it
+ * is retried.  Once rows have been handed to the socket, a dead link
+ * still drains and drops the rest of that page so the Apple II cannot
+ * wedge on a printer that never answers.
  *
  * Everything is non-blocking against the transport and allocation-free:
  * output lands in a fixed linear FIFO ring (the only buffer that has to
@@ -57,8 +61,11 @@ class JobStream {
     // Drive one queued page to completion. Returns immediately when no
     // page is queued (R_IDLE). Call repeatedly; bytesOut (optional)
     // accumulates bytes handed to the transport.
+    // nowUs: firmware passes time_us_64().  Nonzero arms the idle gate
+    // between pages (see the file comment).  0, the host-test default,
+    // sends the next page as soon as the previous reply is in.
     Result page(BandPaper *band, const pwg::PageGeom &geom,
-                size_t *bytesOut = nullptr);
+                size_t *bytesOut = nullptr, int64_t nowUs = 0);
 
     bool connected() const { return connected_; }
     // Close the connection (e.g. to free a TLS session's RAM).  Only call
@@ -93,6 +100,13 @@ class JobStream {
     bool appendChunk(const uint8_t *p, size_t n); // atomic chunk frame
     size_t drain();                               // -> bytes sent to net
     bool tailAndReply(BandPaper *band, size_t *bytesOut, Result *out);
+    // Get-Printer-Attributes / printer-state, non-blocking.  R_AGAIN:
+    // still waiting (caller must not start the page).  R_DONE: idle,
+    // stopped, attribute absent, or the wait gave up.
+    Result waitUntilIdle();
+    bool sendStateQuery();
+    void noteQueryByte(uint8_t b);
+    void armIdleWait();
 
     iw_transport *t_ = nullptr;
     char host_[64];
@@ -121,6 +135,21 @@ class JobStream {
 
     uint32_t pagesSent_ = 0;
     uint32_t pagesFailed_ = 0;
+
+    int64_t nowUs_ = 0;
+    // After a page is accepted, hold the next one until the printer is
+    // idle.  The band keeps that page's rows (the Apple II stalls on
+    // TDRE); nothing is dropped while we wait.
+    bool waitIdle_ = false;
+    bool querySent_ = false;
+    int64_t nextPollUs_ = 0;
+    int64_t waitSinceUs_ = 0;
+    iw_http_resp queryResp_{};
+    int stateValue_ = -1;     // printer-state enum, -1 if not seen
+    int stateMatch_ = 0;      // bytes matched of "printer-state"
+    int stateGot_ = 0;        // bytes collected after the name
+    uint8_t stateTail_[6]{};
+    char jobName_[16]{};
 };
 
 #endif  // __cplusplus

@@ -7,6 +7,11 @@
 namespace {
 
 constexpr int kDpi = 1440;
+// Letter is 11 in (66 lines at 6 LPI). A full form shows 64.5 lines on
+// the ET-4850 and the rest is clipped, with the last visible pixel
+// about 5 mm from the bottom edge. Break at 64 lines so that half line
+// starts the next page instead.
+constexpr int kFormH = 64 * (kDpi / 6);
 
 struct Pitch {
     double cpi;
@@ -40,7 +45,7 @@ int digit(uint8_t ch) {
 
 ImageWriter::ImageWriter(Paper *paper)
     : paper_(paper),
-      formH_(kDpi * 11),
+      formH_(kFormH),
       lineHeight_(kDpi / 6) {}
 
 void ImageWriter::write(const uint8_t *bytes, size_t len) {
@@ -430,7 +435,7 @@ void ImageWriter::dispatchNumber() {
     case 'H': {
         int dots = n * (kDpi / 144);
         if (dots < kDpi) dots = kDpi;
-        if (dots > kDpi * 11) dots = kDpi * 11;
+        if (dots > kFormH) dots = kFormH;
         formH_ = dots;
         state_ = State::Ground;
         break;

@@ -76,9 +76,36 @@ int main() {
         text(iw, "after ff");
         iw.finish();
         CHECK(paper.minY < 480);
-        for (int i = 0; i < 70; i++) text(iw, "y\r\n");  // > 66 lines
+        for (int i = 0; i < 70; i++) text(iw, "y\r\n");  // past the 64-line form
         iw.finish();
         CHECK(paper.pages >= 2);
+    }
+    // 6 LPI text pages at 64 lines. The 64th line feed is the one that
+    // crosses the form, so those 64 lines are on the first page and the
+    // next line starts at the top of the next page. An ESC H that asks
+    // for a full 11 in is clamped to the same length.
+    {
+        Rec paper;
+        ImageWriter iw(&paper);
+        for (int i = 0; i < 63; i++) text(iw, "line\r\n");
+        iw.finish();
+        CHECK(paper.pages == 0);
+        text(iw, "line\r\n");
+        iw.finish();
+        CHECK(paper.pages == 1);
+        paper.clearInk();
+        text(iw, "next page\r\n");
+        iw.finish();
+        CHECK(paper.pages == 1);
+        CHECK(paper.minY < 480);
+    }
+    {
+        Rec paper;
+        ImageWriter iw(&paper);
+        text(iw, "\x1bH1584");  // 11 in, in 1/144 in units
+        for (int i = 0; i < 64; i++) text(iw, "line\r\n");
+        iw.finish();
+        CHECK(paper.pages == 1);
     }
     if (failures == 0) printf("newpage_test: all passed\n");
     return failures ? 1 : 0;

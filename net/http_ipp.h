@@ -62,6 +62,12 @@ typedef struct iw_http_resp {
     char line[24];           /* lowercase header-name accumulation */
     uint8_t lineLen;
     int32_t value;           /* parsed number (status digits, CL, chunk size) */
+    /* Optional IPP payload capture. NULL (the job stream) discards bytes.
+     * `ipp find` points this at a 2048-byte buffer. Chunk framing is not
+     * stored; only the IPP bytes are. */
+    uint8_t *capture;
+    uint16_t captureMax;
+    uint16_t captureLen;
 } iw_http_resp;
 
 void iw_http_resp_init(iw_http_resp *r);
@@ -70,6 +76,33 @@ void iw_http_resp_init(iw_http_resp *r);
  * r->complete == 1, the response ended; r->ok says whether the status
  * code was 2xx. */
 iw_err iw_http_resp_byte(iw_http_resp *r, uint8_t b);
+
+/* How many printer-uri-supported values `ipp find` keeps. */
+#define IW_IPP_URI_MAX 4
+/* Payload cap for one Get-Printer-Attributes body. */
+#define IW_IPP_CAPTURE_MAX 2048
+
+/* Attributes `ipp find` prints and (later) shows on the Apple II.
+ * Strings are NUL-terminated. Missing attributes stay empty. */
+typedef struct iw_ipp_attrs {
+    char uri[IW_IPP_URI_MAX][128];
+    int nuri;
+    char model[64];     /* printer-make-and-model */
+    char formats[96];   /* document-format-supported, ", "-joined */
+    char pwg[64];       /* pwg-raster-document-type-supported */
+} iw_ipp_attrs;
+
+/* Walk a Get-Printer-Attributes body (IPP bytes, no HTTP framing).
+ * Stops at 2048 bytes or the end-of-attributes tag. False when the
+ * 8-byte IPP header is not present. */
+bool iw_ipp_walk_attrs(const uint8_t *body, size_t len, iw_ipp_attrs *out);
+
+/* URI to save. Prefer a printer-uri-supported whose path has a "print"
+ * segment (/ipp/print, not /ipp/printer). Otherwise the first supported
+ * URI. When the attribute is absent, fallback (the path that returned
+ * HTTP 2xx). False when nothing fits in out. */
+bool iw_ipp_pick_queue(const iw_ipp_attrs *attrs, const char *fallback,
+                       char *out, size_t cap);
 
 #ifdef __cplusplus
 }

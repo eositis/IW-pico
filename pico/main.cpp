@@ -414,10 +414,10 @@ pwg::PageGeom make_geom(const BandPaper &band, const iw_cfg &cfg) {
     g.dpi = band.dpi();
     g.widthPx = band.widthPx();
     g.heightPx = band.heightPx();
-    /* srgb24 is the only wire format that benefits from keeping four
-     * ink planes; everything else prints like a mono ImageWriter (the
-     * band flattens every ribbon color to black). */
-    g.color = cfg.pwg_color == 2 && cfg.color_mode && band.planes() == 4;
+    /* srgb24 keeps the four ribbon planes. gray8 flattens every
+     * ribbon color to black. Which one is in force comes from the
+     * color mode (see iw_cfg_effective_pwg). */
+    g.color = iw_cfg_effective_pwg(&cfg) == 2 && band.planes() == 4;
     if (cfg.page_size == BandPaper::PAGE_A4) {
         g.widthPt = 595;
         g.heightPt = 842;
@@ -448,7 +448,7 @@ bool reinit_dev(bool full) {
         BandPaper::Params p;
         p.dpi = g_cfg.dpi;
         p.size = g_cfg.page_size ? BandPaper::PAGE_A4 : BandPaper::PAGE_LETTER;
-        p.color = g_cfg.color_mode != 0 && g_cfg.pwg_color == 2;
+        p.color = iw_cfg_effective_pwg(&g_cfg) == 2;
         p.rollback = g_cfg.rollback_rows ? g_cfg.rollback_rows : 384;
         bool ok = false;
         for (int slots : {768, 512, 384, 256, 192, 128, 96, 64, 48, 32}) {
@@ -763,10 +763,10 @@ void pump_apple_fifo(int64_t now) {
         g_lastRxUs = now;
         if (inked)
             g_rxActive = true;
-    } else if (multicore_fifo_rvalid()) {
-        /* Bytes are waiting but not being taken (ring backpressure, or
-         * the loop was blocked in a TLS connect): the Apple II is still
-         * sending, so this is not idleness.  Without this the 8 s idle
+    } else if (multicore_fifo_rvalid() || g_band.backpressured(g_burstRows)) {
+        /* Bytes are waiting but not being taken, or the ring is full and
+         * the Apple II is stalled on TDRE with the FIFO already drained.
+         * Either way it is still sending.  Without this the 8 s idle
          * timer fires mid-document and breaks the page early. */
         g_lastRxUs = now;
     }
@@ -898,9 +898,10 @@ void check_a2_reset() {
  * a few seconds (DNS + TCP + HTTP); the Apple II only sees TDRE drop.
  * They feed the watchdog throughout. */
 
-/* Minimal IPP Get-Printer-Attributes body (RFC 8011 4.2, op 0x000B).  The
- * reply body is not parsed: a 200 from an IPP endpoint proves host, port
- * and path are all correct, which is all `test` claims. */
+/* Minimal IPP Get-Printer-Attributes body (RFC 8011 4.2, op 0x000B).
+ * `test` only checks the HTTP status. `ipp find` also reads the reply
+ * body, so the request asks for the attributes that walk cares about.
+ * Further requested-attributes values use an empty name (1setOf). */
 size_t build_get_attrs(uint8_t *b, size_t cap, const char *uri) {
     struct Attr {
         uint8_t tag;
@@ -914,7 +915,10 @@ size_t build_get_attrs(uint8_t *b, size_t cap, const char *uri) {
         {0x47, "attributes-charset", "utf-8", 5},
         {0x48, "attributes-natural-language", "en", 2},
         {0x45, "printer-uri", nullptr, 0},
-        {0x44, "requested-attributes", "printer-name", 12},
+        {0x44, "requested-attributes", "printer-uri-supported", 21},
+        {0x44, "", "printer-make-and-model", 22},
+        {0x44, "", "document-format-supported", 26},
+        {0x44, "", "pwg-raster-document-type-supported", 35},
     };
     size_t ulen = strlen(uri);
     size_t n = 0;
@@ -1110,12 +1114,26 @@ struct ProbeOut {
     iw_http_resp r;
     bool bad;     /* unparsable HTTP */
     int ms;
+    /* Optional IPP body capture. Set before the call; ipp_probe keeps
+     * the pointer and writes bodyLen. NULL discards the payload. */
+    uint8_t *body;
+    size_t bodyCap;
+    size_t bodyLen;
 };
 
 void ipp_probe(iw_transport *t, bool tls, const char *host, uint16_t port,
                const char *path, const char *uri, ProbeOut *o) {
+    uint8_t *grab = o->body;
+    size_t grabCap = o->bodyCap;
     memset(o, 0, sizeof *o);
+    o->body = grab;
+    o->bodyCap = grabCap;
     iw_http_resp_init(&o->r);
+    if (o->body && o->bodyCap) {
+        o->r.capture = o->body;
+        o->r.captureMax =
+            o->bodyCap > 65535 ? 65535 : static_cast<uint16_t>(o->bodyCap);
+    }
     t->tls = tls ? 1 : 0;
     int64_t t0 = time_us_64();
     o->connectErr = t->connect(t, host, port);
@@ -1124,7 +1142,7 @@ void ipp_probe(iw_transport *t, bool tls, const char *host, uint16_t port,
         o->ms = (int)((time_us_64() - t0) / 1000);
         return;
     }
-    uint8_t body[384];
+    uint8_t body[512];
     size_t blen = build_get_attrs(body, sizeof body, uri);
     char head[320];
     int hn = snprintf(head, sizeof head,
@@ -1160,6 +1178,7 @@ void ipp_probe(iw_transport *t, bool tls, const char *host, uint16_t port,
     }
     o->ms = (int)((time_us_64() - t0) / 1000);
     o->step = (o->r.complete && !o->bad) ? PS_REPLY : PS_NO_REPLY;
+    o->bodyLen = o->r.captureLen;
     t->close(t);
 }
 
@@ -1228,6 +1247,85 @@ void tls_autodetect(bool idle) {
         }
     }
     iw_lwip_release(t);
+}
+
+/* `ipp find <ipv4>`: try the usual queue paths on port 631. The first
+ * HTTP 2xx wins. A 426 retries that same path over TLS. The saved URI
+ * is a printer-uri-supported value whose path is the print queue, or
+ * the path that answered when the attribute is missing. */
+bool console_find(void *, const char *ip, char *uri, size_t uriCap,
+                  char *out, size_t outCap) {
+    if (!iw_lwip_net_ready()) {
+        snprintf(out, outCap, "find: net down (%s)",
+                 g_netState == NET_CONNECTING ? "joining"
+                 : g_netState == NET_LINKED   ? "no ip"
+                                              : "off");
+        return false;
+    }
+    if (g_band.streamActive() || g_jobs.ringPending()) {
+        snprintf(out, outCap, "find: busy (job in flight)");
+        return false;
+    }
+    /* A kept-alive TLS session holds the RAM the probe handshake needs. */
+    g_jobs.release();
+    iw_transport *t = iw_lwip_acquire();
+    if (!t) {
+        snprintf(out, outCap, "find: transport busy");
+        return false;
+    }
+
+    static const char *kPaths[] = {"/ipp/print", "/ipp/printer", "/ipp", "/"};
+    static uint8_t capBody[IW_IPP_CAPTURE_MAX];
+    static iw_ipp_attrs attrs;
+    bool saved = false;
+
+    for (const char *path : kPaths) {
+        char probeUri[192];
+        snprintf(probeUri, sizeof probeUri, "ipp://%s:631%s", ip, path);
+        ProbeOut o{};
+        o.body = capBody;
+        o.bodyCap = sizeof capBody;
+        ipp_probe(t, false, ip, 631, path, probeUri, &o);
+        if (o.step == PS_CONNECT_FAIL) {
+            snprintf(out, outCap, "find: connect %s:631 failed (%d)", ip,
+                     (int)o.connectErr);
+            break;
+        }
+        if (o.step == PS_REPLY && o.r.status == 426) {
+            snprintf(probeUri, sizeof probeUri, "ipps://%s:631%s", ip, path);
+            o = ProbeOut{};
+            o.body = capBody;
+            o.bodyCap = sizeof capBody;
+            ipp_probe(t, true, ip, 631, path, probeUri, &o);
+        }
+        if (o.step != PS_REPLY || !o.r.ok)
+            continue;
+
+        iw_ipp_walk_attrs(capBody, o.bodyLen, &attrs);
+        char chosen[128];
+        if (!iw_ipp_pick_queue(&attrs, probeUri, chosen, sizeof chosen) ||
+            strlen(chosen) >= uriCap) {
+            snprintf(out, outCap, "find: queue URI at %s does not fit", ip);
+            break;
+        }
+        snprintf(uri, uriCap, "%s", chosen);
+        int n = snprintf(out, outCap, "find: %s\n%s",
+                         attrs.model[0] ? attrs.model : "(unknown model)",
+                         chosen);
+        if (n < 0)
+            n = 0;
+        if (attrs.formats[0] && (size_t)n < outCap)
+            n += snprintf(out + n, outCap - (size_t)n, "\nformats: %s",
+                          attrs.formats);
+        if (attrs.pwg[0] && n > 0 && (size_t)n < outCap)
+            snprintf(out + n, outCap - (size_t)n, "\npwg: %s", attrs.pwg);
+        saved = true;
+        break;
+    }
+    if (!saved && out[0] == '\0')
+        snprintf(out, outCap, "find: no IPP queue at %s:631", ip);
+    iw_lwip_release(t);
+    return saved;
 }
 
 bool console_probe(void *, char *out, size_t cap) {
@@ -1369,6 +1467,8 @@ int main() {
     con.reboot_ctx = nullptr;
     con.probe = console_probe;
     con.probe_ctx = nullptr;
+    con.find = console_find;
+    con.find_ctx = nullptr;
     con.sample = console_sample;
     con.sample_ctx = nullptr;
     con.scan = console_scan;
@@ -1455,7 +1555,9 @@ int main() {
             iw_lwip_net_ready()) {
             if (!g_band.streamActive())
                 tls_autodetect(false); /* before a page's first byte, not mid-page */
-            g_jobs.page(&g_band, g_geom);
+            /* now arms the idle gate: the next page waits until the
+             * printer has finished the one it just accepted. */
+            g_jobs.page(&g_band, g_geom, nullptr, now);
         } else if (!g_tlsProbed && !g_rxActive && iw_lwip_net_ready()) {
             /* Idle: learn whether the printer wants TLS now, so the first
              * byte of a print does not pay for the probe. */

@@ -29,9 +29,9 @@ the Apple II prints it.
   (rollback) support, so proportional spacing, superscripts and the
   ImageWriter graphics backfeed all work with zero page buffering.
 - **Wire:** PWG/1.0 `Print-Job` over HTTP/1.1 chunked transfer, 2
-  transport slots, produced strictly as a stream. Mono pages go out as
-  `sbitsbinary` (bitonal); color pages composite the 4 CMYK ribbon
-  planes to `srgb24`.
+  transport slots, produced strictly as a stream. Color is the default
+  and composites the 4 CMYK ribbon planes to `srgb24`. `color mono`
+  collapses every ribbon strike to black and sends 8-bit gray.
 - **Config:** Wi-Fi SSID/PSK, country code, DHCP or static IP, the IPP
   URI, page size, DPI, color mode, and tuning knobs live in a
   double-buffered, CRC'd journal in two flash sectors — every console
@@ -114,9 +114,12 @@ with the work it was built from.
    ssid MyWifi
    password s3cret
    country DE
-   ipp ipp://192.168.1.50:631/ipp/print
+   ipp find 192.168.1.50
    ```
 
+   `ipp find` tries the usual queue paths on port 631 and saves the one
+   the printer reports, so you do not have to know `/ipp/print`. A URI
+   can still be set by hand (`ipp ipp://192.168.1.50:631/ipp/print`).
    Watch `net: up 192.168.1.123`, then verify with `test` (sends an IPP
    Get-Printer-Attributes probe and reports the HTTP status) and `sample`
    (queues a canned self-test page through the real print pipeline).
@@ -150,11 +153,10 @@ First-boot bench checklist: **[docs/hil-checklist.md](docs/hil-checklist.md)**.
 | Country | `US` | `country` |
 | IP | DHCP | `net dhcp` / `net static ip gw mask` |
 | DNS resolver | DHCP server (gateway when static) | `net dns <ipv4>` / `net dns clear` |
-| IPP URI | unset | `ipp ipp://host[:port][/path]` (port 631, path `/`; host = IP or hostname) |
+| IPP URI | unset | `ipp find <ipv4>`, or `ipp ipp://host[:port][/path]` (port 631, path `/`; host = IP or hostname) |
 | Page | US Letter | `page letter \| a4` |
 | DPI | 300 (any value 72–1440; 300 is the network-printer standard) | `dpi` |
-| Color | mono | `color mono` / `color color` |
-| PWG color | auto | `pwgcolor auto \| gray8 \| srgb24` (`gray1` = alias) |
+| Color | color | `color color` (default) / `color mono` (faster, black ink only) |
 | Auto-LF after CR | on | `autolf on \| off` |
 | Idle page flush | 8 s (0 = never) | `idle` |
 | Backfeed window | auto | `rollback` |

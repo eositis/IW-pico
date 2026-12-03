@@ -56,6 +56,10 @@ bool JobStream::begin(iw_transport *t, const char *ippUri, uint8_t *ring,
     std::memcpy(uri_, ippUri, ul + 1);
     connected_ = false;
     tls_ = iw_uri_is_tls(ippUri) != 0;
+    waitIdle_ = false;
+    querySent_ = false;
+    nextPollUs_ = 0;
+    waitSinceUs_ = 0;
     return true;
 }
 
@@ -174,11 +178,183 @@ size_t JobStream::drain() {
     return sent;
 }
 
+void JobStream::noteQueryByte(uint8_t b) {
+    static const char key[] = "printer-state";
+    if (stateMatch_ < 13) {
+        if (b == static_cast<uint8_t>(key[stateMatch_]))
+            stateMatch_++;
+        else
+            stateMatch_ = (b == static_cast<uint8_t>(key[0])) ? 1 : 0;
+        return;
+    }
+    stateTail_[stateGot_++] = b;
+    if (stateGot_ < 6)
+        return;
+    unsigned vlen = (static_cast<unsigned>(stateTail_[0]) << 8) | stateTail_[1];
+    uint8_t replay[6];
+    std::memcpy(replay, stateTail_, 6);
+    stateMatch_ = 0;
+    stateGot_ = 0;
+    if (vlen == 4) {
+        stateValue_ = (replay[2] << 24) | (replay[3] << 16) | (replay[4] << 8) |
+                      replay[5];
+        return;
+    }
+    // "printer-state-reasons" shares the prefix.  Those six bytes are the
+    // rest of that name, not a value; scan them so the real attribute is
+    // not swallowed.
+    for (int i = 0; i < 6; i++)
+        noteQueryByte(replay[i]);
+}
+
+void JobStream::armIdleWait() {
+    waitIdle_ = true;
+    querySent_ = false;
+    stateValue_ = -1;
+    stateMatch_ = 0;
+    stateGot_ = 0;
+    iw_http_resp_init(&queryResp_);
+    waitSinceUs_ = nowUs_;
+    nextPollUs_ = nowUs_;
+}
+
+bool JobStream::sendStateQuery() {
+    char ipp[320];
+    char *p = ipp;
+    char *end = ipp + sizeof ipp;
+    auto u8 = [&](unsigned v) -> bool {
+        if (p >= end)
+            return false;
+        *p++ = static_cast<char>(v);
+        return true;
+    };
+    auto u16 = [&](unsigned v) -> bool { return u8(v >> 8) && u8(v); };
+    auto raw = [&](const char *s, size_t n) -> bool {
+        if (static_cast<size_t>(end - p) < n)
+            return false;
+        std::memcpy(p, s, n);
+        p += n;
+        return true;
+    };
+    auto attr = [&](unsigned tag, const char *name, const char *val) -> bool {
+        size_t nl = std::strlen(name);
+        size_t vl = std::strlen(val);
+        return u8(tag) && u16(static_cast<unsigned>(nl)) && raw(name, nl) &&
+               u16(static_cast<unsigned>(vl)) && raw(val, vl);
+    };
+    if (!u16(0x0101) || !u16(0x000B) || !u16(0) || !u16(1) || !u8(0x01))
+        return false;
+    if (!attr(0x47, "attributes-charset", "utf-8") ||
+        !attr(0x48, "attributes-natural-language", "en") ||
+        !attr(0x45, "printer-uri", uri_) ||
+        !attr(0x44, "requested-attributes", "printer-state") || !u8(0x03))
+        return false;
+    size_t blen = static_cast<size_t>(p - ipp);
+
+    char head[384];
+    int hn = std::snprintf(head, sizeof head,
+                           "POST %s HTTP/1.1\r\nHost: %s:%u\r\n"
+                           "Content-Type: application/ipp\r\n"
+                           "Content-Length: %u\r\n"
+                           "Connection: keep-alive\r\n\r\n",
+                           path_, host_, static_cast<unsigned>(port_),
+                           static_cast<unsigned>(blen));
+    if (hn <= 0 || static_cast<size_t>(hn) >= sizeof head)
+        return false;
+    if (len_ > 0)
+        drain();
+    if (len_ > 0)
+        return false;  // socket still backed up; retry without a second copy
+    if (!appendRaw(reinterpret_cast<const uint8_t *>(head),
+                   static_cast<size_t>(hn)) ||
+        !appendRaw(reinterpret_cast<const uint8_t *>(ipp), blen)) {
+        len_ = off_ = 0;
+        return false;
+    }
+    drain();
+    return len_ == 0;
+}
+
+JobStream::Result JobStream::waitUntilIdle() {
+    // 45 s is longer than one text sheet on the ET-4850.  Past that, send
+    // anyway: a printer that never reports idle must not stall the Apple II
+    // for the rest of the listing.
+    if (waitSinceUs_ != 0 && nowUs_ - waitSinceUs_ > 45000000) {
+        waitIdle_ = false;
+        querySent_ = false;
+        return R_DONE;
+    }
+    if (!querySent_) {
+        if (nowUs_ < nextPollUs_)
+            return R_AGAIN;
+        if (!connected_ && !connect())
+            return R_AGAIN;
+        stateValue_ = -1;
+        stateMatch_ = 0;
+        stateGot_ = 0;
+        iw_http_resp_init(&queryResp_);
+        if (!sendStateQuery())
+            return R_AGAIN;
+        querySent_ = true;
+        return R_AGAIN;
+    }
+    if (len_ > 0) {
+        drain();
+        if (len_ > 0)
+            return R_AGAIN;
+    }
+    uint8_t buf[128];
+    int n = t_->read(t_, buf, sizeof buf);
+    if (n == IW_EAGAIN)
+        return R_AGAIN;
+    if (n <= 0) {
+        // No usable answer (EOF, reset).  Don't hold the listing hostage.
+        disconnect();
+        waitIdle_ = false;
+        querySent_ = false;
+        return R_DONE;
+    }
+    for (int i = 0; i < n && !queryResp_.complete; i++) {
+        noteQueryByte(buf[i]);
+        if (iw_http_resp_byte(&queryResp_, buf[i]) != IW_OK) {
+            disconnect();
+            waitIdle_ = false;
+            querySent_ = false;
+            return R_DONE;
+        }
+    }
+    if (!queryResp_.complete)
+        return R_AGAIN;
+    querySent_ = false;
+    if (queryResp_.close)
+        disconnect();
+    // RFC 8011 printer-state: 3 idle, 4 processing, 5 stopped.
+    if (stateValue_ == 4) {
+        nextPollUs_ = nowUs_ + 1000000;
+        return R_AGAIN;
+    }
+    waitIdle_ = false;
+    return R_DONE;
+}
+
 JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
-                                  size_t *bytesOut) {
+                                  size_t *bytesOut, int64_t nowUs) {
+    nowUs_ = nowUs;
     if (!band)
         return R_IDLE;
     if (!band->streamActive()) {
+        if (!band->streamable())
+            return R_IDLE;
+        // The page stays in the band until the printer can take another
+        // sheet and the socket is actually up.  Claiming it first, then
+        // failing the connect, used to discard the whole page.
+        if (nowUs_ != 0 && waitIdle_) {
+            Result w = waitUntilIdle();
+            if (w != R_DONE)
+                return w;
+        }
+        if (!connect())
+            return R_AGAIN;
         if (!band->streamStart())
             return R_IDLE;
         headSent_ = bodyOpen_ = tailSent_ = false;
@@ -213,8 +389,12 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
         if (cap_ - off_ - len_ < IW_IPP_REQ_MAX + 8 && (drain(), cap_ - off_ - len_ < IW_IPP_REQ_MAX + 8))
             return R_AGAIN;
         char req[IW_IPP_REQ_MAX];
-        iw_ipp_params prm{uri_, user_, job_,
-                                    static_cast<uint16_t>(reqId_++)};
+        // A fresh name per page.  The ET-4850 treats a repeated job-name
+        // as the same queued job and keeps only the newest copy.
+        std::snprintf(jobName_, sizeof jobName_, "iw-%lu",
+                      static_cast<unsigned long>(reqId_));
+        iw_ipp_params prm{uri_, user_, jobName_,
+                          static_cast<uint16_t>(reqId_++)};
         size_t n = iw_ipp_build_request(req, sizeof(req), path_, host_, port_,
                                         &prm);
         if (n == 0) {
@@ -399,17 +579,24 @@ JobStream::Result JobStream::page(BandPaper *band, const pwg::PageGeom &geom,
     }
 
     band->streamEnd();
-    if (resp_.close)
-        disconnect();  // honor Connection: close; next page reconnects
+    // Close after every firmware page, not only when the printer asks.
+    // The FIN is what makes the ET-4850 commit the sheet; the next page
+    // then waits until printer-state leaves "processing".  Host tests
+    // (nowUs == 0) keep the old keep-alive behaviour.
+    if (resp_.close || nowUs_ != 0)
+        disconnect();
     // HTTP 200 can still hide an IPP rejection (the EPSON's canned
     // 0x0408 arrives behind exactly that).  RFC 8011 4.1.10: 0x0100..0x01ff
     // are successful-ignored/subscribed -- the job was accepted -- so the
     // whole 0x00xx/0x01xx band counts; only 0x02xx+ is an error.
     if (resp_.ok && resp_.ippStatus < 0x0200) {
         pagesSent_++;
+        if (nowUs_ != 0)
+            armIdleWait();
         return R_DONE;
     }
     pagesFailed_++;
-    // Rejected job (HTTP 4xx/5xx): keep the connection; CUPS survives it.
+    // Rejected job (HTTP 4xx/5xx): the connection is already down when a
+    // clock was passed.  CUPS (nowUs == 0) keeps it.
     return R_DROP;
 }

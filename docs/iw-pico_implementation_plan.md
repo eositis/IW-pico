@@ -14,14 +14,14 @@ false:
 * **Print‑Job is chunked HTTP/1.1, not a pre‑known Content‑Length**
   (§E): the job opens at first ink and streams, so the total raster
   size is not known up front.
-* **`pwgcolor auto` sends bitonal `sbitsbinary` for mono pages and
-  `srgb24` for color pages** (§C, §E); 8‑bit gray is `gray8` (alias
-  `gray1`), and "gray1" no longer denotes the composite.
+* **Color is the default, and there is no `pwgcolor` command** (§C,
+  §H). `color color` sends srgb24; `color mono` sends 8‑bit gray and
+  is the faster path. The design text's `pwgcolor` setting and the
+  "Get‑Printer‑Attributes decides gray vs srgb" sketch are not in the
+  console.
 * **The IPPS‑on‑426 upgrade (§E) is implemented**: one small plain
   probe before the first page switches to direct TLS on the same port;
-  `status` shows `tls on`, `test` reports both attempts. The
-  "Get‑Printer‑Attributes result at boot decides gray1 vs srgb24"
-  sketch was replaced by this + `pwgcolor`.
+  `status` shows `tls on`, `test` reports both attempts.
 
 Follow-on work (discovery, Apple II panel, diagnostics reporting) is
 planned in [iw-pico-next-steps.md](iw-pico-next-steps.md).
@@ -92,7 +92,7 @@ Two 4 KiB sectors at fixed offsets 0x1FE000/0x1FF000 (below the 2 MB mark so the
 Schema: ssid[33], psk[65], country[3], static-ip flags (ip/gw/net), ipp_uri[128], page_size(u8), dpi(u16), color_mode(u8: mono/color), pwg_color(auto/gray1/srgb24), auto_lf(bool), idle_flush_s(u16), rollback_rows(u16). Saved snapshot mirrored to RAM for core‑1 DIP reads.
 Writes go through flash_range_erase/program (SDK runs RAM‑resident, IRQs briefly off — only triggered from console/idle, never mid‑job).
 H. Console + status (USB CDC, stdio_usb like super-serial-card)
-Commands: help, status, ssid [x], password x, country x, ipp [uri], net dhcp|static ..., page letter|a4, dpi n, color mono|color, pwgcolor auto|gray1|srgb24, autolf on|off, idle s, wifi scan, test (probe printer + report), sample (render & print test page), factory, reboot. Each change auto‑saves. status = config, wifi link/IP, queue counters (rx/tx bytes, pages sent/failed, dropped‑ink).
+Commands: help, status, ssid [x], password x, country x, ipp [uri], net dhcp|static ..., page letter|a4, dpi n, color mono|color, autolf on|off, idle s, wifi scan, test (probe printer + report), sample (render & print test page), factory, reboot. Each change auto‑saves. status = config, wifi link/IP, queue counters (rx/tx bytes, pages sent/failed, dropped‑ink).
 Boot with no SSID configured: stay in console mode, slow LED blink. No host PC required for printing once configured.
 Keep the super‑serial‑card README's “A2Pico USB Pwr off” warning.
 Memory budget (RP2350 520 KB, static plan)

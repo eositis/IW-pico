@@ -48,12 +48,18 @@ struct Result {
     uint64_t hash;
     uint32_t dropped;
     long rows;
+    int pages;
+    int blankPages;
+    uint32_t droppedPages;
 };
 
 // Stream the doc.  `slow`: the streamer hands off one row every `slow`
 // pump iterations (an underfed network); 0 means "as fast as possible".
+// `hold`: after a page's last row, leave that stream open (the firmware
+// is blocked in the HTTP reply) for this many pump iterations while the
+// Apple II keeps sending.  0 closes the page immediately.
 Result run(int dpi, int ringSlots, int rollback, int slow,
-           const std::string &doc) {
+           const std::string &doc, int hold = 0) {
     BandPaper::Params p;
     p.dpi = dpi;
     p.size = BandPaper::PAGE_LETTER;
@@ -65,26 +71,56 @@ Result run(int dpi, int ringSlots, int rollback, int slow,
     if (!band.init(p, arena.data(), arena.size())) {
         printf("FAIL band init (%d slots)\n", ringSlots);
         failures++;
-        return {0, 0, 0};
+        return {};
     }
     ImageWriter iw(&band);
 
     uint64_t h = 1469598103934665603ull;
     long rows = 0;
+    int pages = 0;
+    int blankPages = 0;
+    int pause = 0;
+    bool pageInk = false;
     auto stream = [&]() {
+        // Reply wait: every row of this page is handed off, but streamEnd
+        // has not run (firmware is still reading the HTTP reply).  The
+        // Apple II keeps sending into the next page meanwhile.
+        if (pause > 0) {
+            if (--pause == 0 && band.streamActive() && band.pageDone()) {
+                pages++;
+                if (!pageInk)
+                    blankPages++;
+                pageInk = false;
+                band.streamEnd();
+            }
+            return;
+        }
         if (!band.streamActive() && !band.streamStart())
             return;
+        if (band.pageDone()) {
+            if (hold > 0) {
+                pause = hold;
+                return;
+            }
+            pages++;
+            if (!pageInk)
+                blankPages++;
+            pageInk = false;
+            band.streamEnd();
+            return;
+        }
         BandPaper::Row r;
         if (band.rowReady() && band.nextRow(&r)) {
-            for (int i = 0; i < band.bytesPerLine(); i++) {
-                uint8_t b = r.blank ? 0 : r.data[i];
-                h = (h ^ b) * 1099511628211ull;
+            if (!r.blank) {
+                pageInk = true;
+                for (int i = 0; i < band.bytesPerLine(); i++) {
+                    uint8_t b = r.data[i];
+                    h = (h ^ b) * 1099511628211ull;
+                }
             }
             band.noteStreamed(1);
             rows++;
         }
-        if (band.pageDone())
-            band.streamEnd();
     };
 
     size_t off = 0;
@@ -128,7 +164,8 @@ Result run(int dpi, int ringSlots, int rollback, int slow,
             break;
         }
     }
-    return {h, band.droppedInkRows(), rows};
+    return {h, band.droppedInkRows(), rows, pages, blankPages,
+            band.droppedPages()};
 }
 
 }  // namespace
@@ -156,6 +193,31 @@ int main() {
     // must still make progress (limit floors at rollback+8), not stall.
     Result hi = run(720, 290, 144, 3, makeDoc(12));
     CHECK(hi.rows > 0);
+
+    // Color at 300 dpi lands on a 128-slot ring (4 planes in the 224 KB
+    // arena).  A long listing is ~14 pages; the streamer lags and then
+    // sits in the HTTP reply between pages.  Every page must still carry
+    // its ink -- a dropped page here is a blank sheet.
+    {
+        const std::string listing = makeDoc(900);
+        Result ref900 = run(300, 4000, 255, 0, listing);
+        CHECK(ref900.dropped == 0);
+        CHECK(ref900.blankPages == 0);
+        CHECK(ref900.pages >= 14);
+        Result colorRing = run(300, 128, 63, 9, listing, 5000);
+        if (colorRing.dropped != 0 || colorRing.blankPages != 0 ||
+            colorRing.pages != ref900.pages || colorRing.hash != ref900.hash)
+            printf("color ring: pages %d (ref %d) blank %d dropped ink %u "
+                   "dropped pages %u hash %s\n",
+                   colorRing.pages, ref900.pages, colorRing.blankPages,
+                   colorRing.dropped, colorRing.droppedPages,
+                   colorRing.hash == ref900.hash ? "same" : "DIFFERENT");
+        CHECK(colorRing.dropped == 0);
+        CHECK(colorRing.droppedPages == 0);
+        CHECK(colorRing.blankPages == 0);
+        CHECK(colorRing.pages == ref900.pages);
+        CHECK(colorRing.hash == ref900.hash);
+    }
 
     if (failures == 0)
         printf("band_backpressure_test: all passed\n");

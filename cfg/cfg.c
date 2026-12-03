@@ -141,8 +141,8 @@ void iw_cfg_default(iw_cfg *c) {
     c->dpi = 300;  /* the only resolution the EPSON ET-4850 IPP endpoint
                     * accepts for full-letter PWG raster (600 exceeds its
                     * decode memory; 240/1440 are rejected outright) */
-    c->color_mode = 0;     /* mono   */
-    c->pwg_color = 0;      /* auto   */
+    c->color_mode = 1;     /* color: ribbon planes, srgb24 on the wire */
+    c->pwg_color = 2;      /* kept in lockstep with color_mode  */
     c->auto_lf = 1;
     c->idle_flush_s = 8;
     c->rollback_rows = 0;  /* auto */

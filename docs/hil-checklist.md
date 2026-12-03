@@ -43,7 +43,7 @@ Open the CDC port at 115200.
       the cmake stamp line) then
       `Apple II ImageWriter -> IPP (PWG). Type `help` on the USB console.`
       plus a `band: …px @300dpi mono, ring N slots` line
-- [ ] `status` echoes defaults (letter, 300, mono, auto, autolf on, idle 8s, dhcp)
+- [ ] `status` echoes defaults (letter, 300, color, autolf on, idle 8s, dhcp)
 - [ ] Every console response starts flush at the left margin (CRLF line
       endings — no stair-stepped `status`/`help` output)
 - [ ] `status` contains `build N ... up ...` (same N as the banner)
@@ -137,19 +137,14 @@ Nonzero `drop` → printer/network too slow: lower `dpi` (e.g. `dpi
 
 ## 8. Color
 
-```
-color color
-pwgcolor srgb24
-```
+Color is already the default. `status` shows `color color`.
 
 - [ ] `sample` prints; then Apple II software that emits ribbon colors
       (`ESC K 1`/`2`/`3`/`4`, e.g. a graphics demo) prints in
       yellow/magenta/cyan/black plus orange/green/purple overlaps —
       no red/blue/violet artifacts, no color on intended-black text
-- [ ] `pwgcolor auto` (default): mono pages still print as 1-bit
-      (check `status`/sniffed job: `color 1 srgb24` on wire for
-      color pages, bitonal for mono)
-- [ ] `color mono` restores plain black
+- [ ] `color mono` prints black only and is the faster path;
+      `color color` restores color
 
 ## 9. Static IP (optional)
 

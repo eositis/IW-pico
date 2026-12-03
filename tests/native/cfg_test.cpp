@@ -115,6 +115,13 @@ int main() {
     iw_cfg_default(&d);
     CHECK(sameCfg(c, d));
     CHECK(c.dpi == 300 && !strcmp(c.country, "US"));
+    CHECK(c.color_mode == 1 && c.pwg_color == 2);
+    CHECK(iw_cfg_effective_pwg(&c) == 2);
+    c.pwg_color = 0;                        /* saved "follow color" + color */
+    CHECK(iw_cfg_effective_pwg(&c) == 2);
+    c.color_mode = 0;
+    c.pwg_color = 0;
+    CHECK(iw_cfg_effective_pwg(&c) == 1);
 
     // 2. full round trip
     iw_cfg w;

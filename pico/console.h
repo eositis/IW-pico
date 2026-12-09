@@ -25,6 +25,8 @@
  *   join <n>                 anchor-join scan result n (wifi hook)
  *   trace on | off | dump | ssc  record/show what the Apple II program sends
  *                            (decoded commands, not raw bytes; trace hook)
+ *   report email [addr]     show or store the diagnostic-report address
+ *   report send [addr]      POST the diagnostic JSON (addr is stored first)
  */
 #ifndef IW_CONSOLE_H
 #define IW_CONSOLE_H
@@ -94,11 +96,21 @@ typedef struct iw_console {
      * available". */
     void (*trace)(void *ctx, const char *arg);
     void *trace_ctx;
+    /* `report send`. Writes one short result line into out. NULL (host
+     * builds) reports "not available". The email is already in cfg. */
+    bool (*report_send)(void *ctx, char *out, size_t cap);
+    void *report_ctx;
 } iw_console;
 
 /* Runs one line (no trailing newline). Returns true when a configuration
  * change was committed to the store (a setter succeeded), false for
  * queries, errors, and commands like `reboot` that do not change config. */
+/* Firmware installs this so a save writes the journal without the SSID
+ * and passphrase (those live in a2pico's shared sector). NULL, the host
+ * default, stores the struct as-is. The callback must not modify *live. */
+void iw_console_set_persist(bool (*fn)(const iw_flash_if *flash,
+                                       const iw_cfg *live));
+
 bool iw_console_exec(iw_console *c, const char *line);
 
 /* Builds the same multi-line report `status` prints: one string, LF

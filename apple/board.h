@@ -59,4 +59,10 @@ typedef struct {
 void board_stats(board_stats_t *out);
 void board(void);
 
+/* Printing serves 341-0065-A. After board_arm_panel_rom(), the next
+ * $CFFF access (the stock epilogue) switches $C800-$C6FF to the panel
+ * bootstrap. The slot page itself never changes. Reset clears both. */
+void board_arm_panel_rom(void);
+void board_use_printer_rom(void);
+
 #endif

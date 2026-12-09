@@ -153,25 +153,56 @@ return, which is what a real ImageWriter needs — set `autolf off` if
 your software sends CR+LF pairs itself, otherwise output will be
 double-spaced.
 
-### Printing a status page from the Apple II
+### Printing a status page, and the control panel
 
-The printer slot is write-only — there is no way back to the card, so
-a full interactive console from the Apple II would need full-duplex
-terminal-mode card emulation (not implemented). The practical
-shortcut is an in-band trigger:
+`ESC ~ S` still prints a status sheet. From Applesoft, with the card in
+slot 1:
 
 ```basic
-10 PRINT CHR$(27);"~S"
+10 PR#1
+20 PRINT CHR$(27);"~S"
+30 PR#0
 ```
 
-The firmware swallows the three-byte sequence `ESC ~ S` and prints a
-status sheet through the normal pipeline — settings, network state,
-uptime, page counters and the firmware build stamp — as its own page.
-Any page in flight is closed and sent first, and the next byte after
-the trigger starts a fresh sheet. The sequence only counts as a whole:
-lone `ESC` bytes and ordinary ImageWriter escapes (`ESC @`, `ESC P`,
-backfeed graphics...) pass through byte-for-byte, and a partial match
-(`ESC ~` followed by anything but `S`) prints literally.
+The firmware swallows those three bytes and prints the report — settings,
+network, uptime, counters, build stamp — as its own page. A page already
+in flight is closed and sent first. The sequence only counts as a whole:
+a lone `ESC`, and ordinary ImageWriter escapes (`ESC @`, `ESC P`,
+backfeed graphics), pass through byte for byte. `ESC ~` followed by
+anything but `S` or `P` prints literally.
+
+`ESC ~ P` opens the control panel that lives on the card. There is no
+separate program to copy onto a disk. After `PR#1`, either of these
+starts it:
+
+```basic
+PRINT CHR$(27);"~P"
+```
+
+or, at the `]` prompt, the Escape key, then `~`, then `P`, then Return.
+
+The card switches in a small bootstrap in place of the usual
+`$C800` printer ROM (the slot page, including the `PR#` entry, stays
+the Super Serial Card ROM, so printing is unchanged). That bootstrap
+reads the panel over the serial port into memory at `$9000` and runs
+it. The screen is 40 columns. The menu sets the same things as the USB
+console: network, printer, diagnostics, and a sample page. Diagnostics
+item 3 is `view printer diagnostics`. The pages are a full screen each
+so a photograph stands on its own. Space or Return advances, `B` goes
+back, `P` prints the same report on the Epson, and `S` sends it. `S`
+asks `email (return=saved)?`. Return uses the address already stored;
+typing an address stores it and then sends. The card posts one JSON
+report to `https://iwprint.ositis.lv/report`. The Wi-Fi passphrase is
+not in it. After `ipp find` or discover, those pages include the
+printer's published identity: make and model, device id, firmware, the
+paper size loaded now, and the protocols and subsets it advertised.
+The footer is `pg 2/7  SP next  P print  S send  B`.
+
+Choosing Exit returns to the Applesoft prompt with output back on the
+screen (`PR#0`, or slot 3 again if 80-column mode was on). The panel
+uses `$8F00` through about `$99FF`. A very large Applesoft program that
+occupied that memory is overwritten; `SAVE` it first. `ESC ~ S` is not
+affected.
 
 ## 4. Color printing
 
@@ -196,6 +227,7 @@ to finish sooner. There is no separate raster-format setting.
 ```
 help status ssid password country ipp net page dpi color
      autolf idle rollback factory reboot test scan join sample trace
+     report email [addr] | report send [addr]
      ipp find <ip>   probe that printer and save its queue
      ipp discover    list printers; saves one when none is set
 ```
@@ -206,8 +238,8 @@ help status ssid password country ipp net page dpi color
 | `ssid <name>` / `password <psk>` | Wi-Fi credentials (`psk` alias ok) |
 | `country XX` | 2-letter ISO WLAN country code |
 | `ipp <uri>` | printer URI, `ipp://host[:port][/path]` |
-| `ipp find <ipv4>` | probe port 631 and save the queue (`/ipp/print` and the other usual paths). Prints the model and the formats the printer reported |
-| `ipp discover` | list up to 4 printers (`_ipp._tcp`, then `_ipps._tcp`). The same address once, preferring the encrypted queue. With no printer saved, one match is probed and saved; several are matched to color or mono. `ipp discover <n>` saves that one. Also runs by itself once Wi-Fi is up and no queue is set |
+| `ipp find <ipv4>` | probe port 631 and save the queue (`/ipp/print` and the other usual paths). Prints the model and the formats the printer reported. The full discovery (firmware, loaded page size, protocols) is on the diagnostic pages |
+| `ipp discover` | list up to 4 printers (`_ipp._tcp`, then `_ipps._tcp`). The same address once, preferring the encrypted queue. With no printer saved, one match is probed and saved; several are matched to color or mono. A printer that is already saved is probed again so the diagnostic pages get its identity, firmware, and loaded page size; the saved queue is left as it is. `ipp discover <n>` saves that one. On the card, Return, Escape, or `0` then Return at the printer-number prompt goes back to the printer menu. The card reads that line itself and does not call the monitor line editor. Also runs by itself once Wi-Fi is up and no queue is set |
 | `net` / `net dhcp` / `net static ip gw mask` | IP configuration |
 | `net dns <ipv4>` / `net dns clear` | DNS resolver override (default: DHCP server, gateway when static) |
 | `page letter` / `page a4` | page size |
@@ -216,6 +248,8 @@ help status ssid password country ipp net page dpi color
 | `autolf on` / `off` | auto line-feed after carriage-return |
 | `idle <s>` | flush a silent page after n seconds (0–3600, 0 = never) |
 | `rollback <rows>` | backfeed window in band rows, 0–2048 (0 = auto) |
+| `report email [addr]` | show or store the address sent with a diagnostic report. One `@`, no spaces, at most 63 characters |
+| `report send [addr]` | POST the diagnostic JSON to `https://iwprint.ositis.lv/report`. An address on the line is stored first. Refuses when no address is stored or the network is down. The Wi-Fi passphrase is omitted. A built-in token rides in the `Authorization` header |
 | `factory` | erase stored settings, back to defaults |
 | `reboot` | warm reboot (`net` changes already re-init themselves) |
 | `test` | IPP probe against the configured printer, HTTP status + ms |

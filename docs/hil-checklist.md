@@ -21,7 +21,7 @@ table at the end.
 
 ```
 cmake -B build-firmware -G Ninja -DPICO_SDK_PATH=$HOME/pico-sdk \
-      -DPICO_BOARD=pico2_w -DIW_PICO_FIRMWARE=ON
+      -DPICO_BOARD=a2pico2 -DIW_PICO_FIRMWARE=ON
 cmake --build build-firmware
 ```
 

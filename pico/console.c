@@ -107,6 +107,23 @@ static void fmt_ipv4(uint32_t a, char *out, size_t cap) {
              (unsigned)a & 0xFF);
 }
 
+/* One @, no spaces or controls, 1..63 characters so it fits the journal. */
+static bool email_ok(const char *s) {
+    size_t n = strlen(s);
+    size_t i;
+    int at = 0;
+    if (n < 1 || n > 63)
+        return false;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 32 || c >= 127)
+            return false;
+        if (c == '@')
+            at++;
+    }
+    return at == 1;
+}
+
 static bool uri_ok(const char *uri) {
     if (!uri[0] || strlen(uri) >= 128)
         return false;
@@ -116,9 +133,20 @@ static bool uri_ok(const char *uri) {
                         sizeof path) == IW_OK;
 }
 
+/* NULL on the host: the journal keeps ssid and psk, which the console
+ * tests round-trip. The firmware points this at a saver that blanks
+ * those two fields on the way to flash. */
+static bool (*g_persist)(const iw_flash_if *, const iw_cfg *) = NULL;
+
+void iw_console_set_persist(bool (*fn)(const iw_flash_if *, const iw_cfg *)) {
+    g_persist = fn;
+}
+
 /* Commit a validated change: persist, report, re-init hook. */
 static bool commit(iw_console *c, const iw_cfg *before, bool full) {
-    if (!iw_cfg_save(c->flash, c->cfg)) {
+    bool stored = g_persist ? g_persist(c->flash, c->cfg)
+                            : iw_cfg_save(c->flash, c->cfg);
+    if (!stored) {
         *c->cfg = *before;
         say(c, "save failed: settings NOT stored");
         return false;
@@ -200,9 +228,11 @@ bool iw_console_exec(iw_console *c, const char *line) {
             "cmds: help status ssid password country ipp net page dpi color\n"
             "      autolf idle rollback factory reboot test scan\n"
             "      join sample trace\n"
+            "      report email [addr] | report send [addr]\n"
             "      ipp find <ip>   probe that printer and save its queue\n"
             "      ipp discover    list printers; saves one when none is set");
         say(c, "apple ii: PRINT CHR$(27);\"~S\" prints a status sheet");
+        say(c, "apple ii: PRINT CHR$(27);\"~P\" opens the control panel");
         return false;
     }
     if (word("status")) {
@@ -273,9 +303,10 @@ bool iw_console_exec(iw_console *c, const char *line) {
             }
             char ipstr[16];
             fmt_ipv4(ip, ipstr, sizeof ipstr);
-            char uri[128];
+            /* Static: this runs on the 2 KB core-0 stack, under TLS. */
+            static char uri[128];
             uri[0] = '\0';
-            char out[512];
+            static char out[512];
             out[0] = '\0';
             bool ok = c->find(c->find_ctx, ipstr, uri, sizeof uri, out,
                               sizeof out);
@@ -314,9 +345,10 @@ bool iw_console_exec(iw_console *c, const char *line) {
                 say(c, "ipp discover: not available in this build");
                 return false;
             }
-            char uri[128];
+            /* Static: this runs on the 2 KB core-0 stack, under mDNS/TLS. */
+            static char uri[128];
             uri[0] = '\0';
-            char out[512];
+            static char out[512];
             out[0] = '\0';
             bool ok = c->discover(c->discover_ctx, which, uri, sizeof uri,
                                   out, sizeof out);
@@ -538,6 +570,59 @@ bool iw_console_exec(iw_console *c, const char *line) {
         bool ok = c->scan(c->scan_ctx, out, sizeof out);
         if (out[0]) say(c, "%s", out);
         else say(c, ok ? "ok" : "failed");
+        return false;
+    }
+    if (word("report")) {
+        const char *r2;
+        size_t n2 = token(rest, &r2);
+        if (n2 == 5 && !memcmp(rest, "email", 5)) {
+            char arg[80];
+            rest_arg(r2, arg, sizeof arg);
+            if (!arg[0]) {
+                say(c, "email %s",
+                    c->cfg->report_email[0] ? c->cfg->report_email : "(unset)");
+                return false;
+            }
+            if (!email_ok(arg)) {
+                say(c, "invalid: email needs one @ and no spaces");
+                return false;
+            }
+            memcpy(c->cfg->report_email, arg, strlen(arg) + 1);
+            return commit(c, &before, false);
+        }
+        if (n2 == 4 && !memcmp(rest, "send", 4)) {
+            char arg[80];
+            bool stored = false;
+            rest_arg(r2, arg, sizeof arg);
+            if (arg[0]) {
+                if (!email_ok(arg)) {
+                    say(c, "invalid: email needs one @ and no spaces");
+                    return false;
+                }
+                memcpy(c->cfg->report_email, arg, strlen(arg) + 1);
+                if (!commit(c, &before, false))
+                    return false;
+                stored = true;
+            }
+            if (!c->cfg->report_email[0]) {
+                say(c, "set an email first");
+                return false;
+            }
+            if (!c->report_send) {
+                say(c, "report send: not available in this build");
+                return stored;
+            }
+            /* Static: the send hook blocks in TLS on the 2 KB stack. */
+            static char out[160];
+            out[0] = '\0';
+            c->report_send(c->report_ctx, out, sizeof out);
+            if (out[0])
+                say(c, "%s", out);
+            else
+                say(c, "send failed");
+            return stored;
+        }
+        say(c, "usage: report email [addr] | report send [addr]");
         return false;
     }
     if (word("join")) {

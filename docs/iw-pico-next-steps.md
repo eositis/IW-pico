@@ -18,7 +18,7 @@ Execute the phases in order. One phase, one commit, then stop. Do not start a la
 Use the calls below. Do not add a third-party IPP, mDNS, JSON, or HTTP stack.
 
 - Phase 2, DNS override: `dns_setserver()` in lwIP, already linked. No new library.
-- Phase 3, `ipp find`: no IPP library exists here or in the Pico SDK. Reuse `ipp_probe()` / `build_get_attrs()` in [pico/main.cpp](../pico/main.cpp). The attribute walk is the same encoding [net/http_ipp.cpp](../net/http_ipp.cpp) already writes (RFC 8010): group tag `0x01` / `0x02` / `0x03` end, then value-tag, u16 name length, name, u16 value length, value. A value-tag below `0x10` means "another value of the previous name". Read `printer-uri-supported`, `printer-make-and-model`, `document-format-supported`, `pwg-raster-document-type-supported` and stop at 2048 bytes. Strings are not NUL-terminated in the body.
+- Phase 3, `ipp find`: no IPP library exists here or in the Pico SDK. Reuse `ipp_probe()` / `build_get_attrs()` in [pico/main.cpp](../pico/main.cpp). The attribute walk is the same encoding [net/http_ipp.cpp](../net/http_ipp.cpp) already writes (RFC 8010): group tag `0x01` / `0x02` / `0x03` end, then value-tag, u16 name length, name, u16 value length, value. A value-tag below `0x10` means "another value of the previous name". Read the discovery set in `build_get_attrs()` (identity, firmware, loaded media, formats, IPP versions and features, security, color, operations) and stop at `IW_IPP_CAPTURE_MAX` (8192) bytes. Strings are not NUL-terminated in the body. Integer, enum, boolean, octetString, and resolution values are kept as well as text.
 - Phase 4, `ipp discover`: this is a library call. lwIP's mDNS app, shipped as the SDK interface library `pico_lwip_mdns`, has `mdns_search_service()` in `lwip/apps/mdns.h`. It sends a PTR browse and delivers each answer to a callback. Do not open a raw UDP PCB and do not set `LWIP_DNS_SUPPORT_MDNS_QUERIES` (that flag only resolves a single `.local` A record). Details and the required `lwipopts.h` edits are in phase 4.
 - Phase 5, Apple II panel: not a Pico library. The program is host-built with cc65 (`cl65 -O -t apple2`), which is not part of the Pico SDK and must already be on the machine. It is not linked into the UF2.
 - Phase 6, report POST: no JSON library and no lwIP HTTP client. `pico_lwip_http` is plain HTTP and cannot do the required HTTPS. Build the JSON with `snprintf`. POST it with the existing altcp TLS transport (`pico_lwip_mbedtls` / `pico_mbedtls` are already linked). The inbox is Python stdlib only.
@@ -57,7 +57,7 @@ Algorithm, reusing `ipp_probe()`:
 4. Walk IPP attributes for `printer-uri-supported`. Prefer a value whose path contains `print`. If the attribute is missing, keep the path that returned 2xx.
 5. Save that URI through the existing `ipp` commit path and reset TLS autodetect so the next job re-probes.
 
-Also request, while the body is in hand, `printer-make-and-model` and `document-format-supported`. Print them on the console line. Phase 5 shows this dump on the Apple II, paged. Phase 6 sends the same dump in the report.
+Also request, while the body is in hand, the discovery set (make and model, device id, firmware, media-ready, formats, IPP versions and features, and the rest of the list in `build_get_attrs()`). Print the model and formats on the console line. Phase 5 shows the full record on the Apple II, paged. Phase 6 sends that same record in the report.
 
 Host test: feed a canned Get-Printer-Attributes body (no sockets) to the attribute walker and the path picker. Firmware trial against the Epson is the user's, after flash.
 
@@ -89,13 +89,11 @@ flowchart LR
 
 ## Phase 5 — Apple II control panel
 
-This is the last phase required for a complete system. It installs nothing off the Apple II and the card: no inbox, no report URL, no extra host service. Phase 6 is optional and comes later.
+This is the last phase required for a complete system. Phase 6, the opt-in report, is separate and is now in the tree.
 
-The 2 KB SSC ROM image is full and must stay the image served at IOSEL during printing. The panel is a separate cc65 `apple2` program in `apple2/panel/` that the user runs from ProDOS. It talks to the card with a line protocol on the existing data register, using the same style of escape the firmware already intercepts for `ESC ~ S`.
+The panel is not a program the user copies onto a disk. The 2 KB SSC ROM stays the image served while printing, byte for byte. `ESC ~ P` (after `PR#n`, `PRINT CHR$(27);"~P"`, or Escape, `~`, `P`, Return) arms a second image for `$C800–$C6FF` only. The slot page, including the `$Cn07` output entry and the `$CFFF` epilogue, is always the stock ROM. The bootstrap in that bank reads the rest of the panel from the Pico over the ACIA into `$9000` and jumps to it. Exit jumps to the Applesoft warm start with output back on the screen. Reset puts the printer ROM back. `ESC ~ S` is unchanged.
 
-Entry from Applesoft, documented in the guide: `PR#n` then the panel's command (proposed `PRINT CHR$(27);"~P"`), which switches the firmware to a line reader until the program sends `bye` or the Apple II resets. Printing bytes are not rasterized in that mode. `ESC ~ S` is unchanged.
-
-Proposed 40x24 screen (monospaced, inverse title, one prompt line). Confirm or edit this before writing the program:
+The screen the bootstrap loads (monospaced, inverse title, one prompt line):
 
 ```
 IW-PICO SETUP          b23
@@ -121,49 +119,49 @@ Submenus replace the menu block, not the status block:
 
 - Network: 1 SSID, 2 password (typed blind, stored, never displayed), 3 DHCP or static IP/gw/mask, 4 country, 5 DNS server, 6 scan and join, 0 back.
 - Printer: 1 discover, 2 find queue at an IP, 3 dpi, 4 mono/color, 5 letter/a4, 0 back.
-- Diagnostics: 1 trace on/off, 2 view diagnostic pages, 0 back. There is no "send report" item in this phase.
+- Diagnostics: 1 trace on, 2 trace off, 3 view printer diagnostics, 0 back. On the pages, `P` prints the report and `S` sends it (phase 6).
 
-The program is a thin drawer. Each key calls the same operations as the USB console (`ssid`, `ipp find`, `ipp discover`). Do not invent a second config store. Do not call `report send`; that command does not exist yet.
+The menu is a thin drawer over the same console commands (`ssid`, `ipp find`, `ipp discover`, `report send`). Do not invent a second config store.
 
-Build with `cl65 -O -t apple2`. Ship the binary plus a short note in the Apple II guide. No ProDOS disk image tooling unless it is already in the repo.
+The bootstrap is ca65, target 6502, linked into the UF2. It is not a ProDOS binary and it is not built with `cl65 -t apple2`.
 
 ### Diagnostic pages (required in this phase)
 
-"View diagnostic pages" dumps the same facts phase 6 will later upload, onto the Apple II text screen, for screenshots. Data, in order, password omitted:
+"View printer diagnostics" dumps the same facts phase 6 uploads, onto the Apple II text screen, for screenshots. Data, in order, password omitted:
 
 - Build number, git hash, uptime, net state, IP, DNS source.
 - Stored config (SSID, country, IPP URI, page, dpi, color, autolf, idle). Never the PSK.
 - Job counters: sent, failed, last HTTP/IPP status, drop counts.
 - SSC counters from `board_stats()`.
-- IPP attributes captured by `ipp find` / the last probe: `printer-make-and-model`, `document-format-supported`, `printer-uri-supported`, `pwg-raster-document-type-supported`. If none have been captured, one page says so.
+- IPP discovery captured by `ipp find` / the last probe. This is the record a later phone-home report will send. It includes make and model, printer name and info, IEEE 1284 device id (brand, model, command set), uuid, DNS-SD name, firmware name and version, printer state and whether it is accepting jobs, media-ready (the loaded page size), media-default and media-supported, document formats and the preferred format, PWG raster types and resolutions, color modes, IPP versions and features, URI security and authentication, compression, PDF versions, sides, operations-supported, charset, language, printer-kind, and pages per minute. `printer-uri-supported` is in the same record. If none have been captured, one page says so. The Wi-Fi passphrase is never on these pages.
 - Trace text, only when a trace buffer is held.
 
 Paging is by full screen, not by scrolling a line. Each page is one 40x24 frame a photograph can hold by itself:
 
 - 22 lines of content, wrapped at column 40. Do not let a line run off the right edge.
 - Line 23 is a rule.
-- Line 24 is the footer: `pg 2/7   SPACE next   B back`. The page number and the page count are both on that line, so a set of screenshots can be ordered and the user can see when the dump ends.
+- Line 24 is the footer: `pg 2/7  SP next  P print  S send  B`. The page number and the page count are both on that line, so a set of screenshots can be ordered and the user can see when the dump ends. `P` and `S` are handled by the panel program; they do not advance the page.
 - SPACE (or RETURN) advances one page and redraws the whole screen. B returns to the diagnostics menu. There is no live scroll.
 
-The firmware serves the text as a list of lines; the Apple II program does the paging. A host test can check that a long fixture splits on 22-line boundaries and that the footer format includes `pg n/m`.
+The firmware serves each page as 24 lines. The Apple II prints the page it is given. A host test checks that a long fixture splits on 22-line boundaries and that the footer format includes `pg n/m`.
 
 ## Phase 6 — Diagnostic report and inbox
 
-Optional. The system is already complete at the end of phase 5. This phase adds an opt-in upload of the same diagnostic pages. Default off. Never send the Wi-Fi PSK. No firmware download and no config apply.
+Implemented. Opt-in: nothing is sent until `S` on a diagnostic page, or `report send` on the console. Never send the Wi-Fi PSK. No firmware download and no config apply.
 
 Firmware:
 
-- Config fields beyond the phase 2 v3 record (v4 if v3 has already shipped): `report_url[128]` empty, `report_email[64]` empty, `report_token[32]` empty.
-- Console: `report url <https://...>`, `report email <addr>`, `report token <secret>`, `report send`.
-- `report send` builds one JSON object, schema 1, and POSTs it with `Content-Type: application/json` over the existing TLS transport. Refuse when URL, email, or token is empty, or when the URL is not `https://`.
-- JSON contents are the phase 5 diagnostic pages, plus `schema` and `email`: build, git hash, uptime; config with `psk` omitted; net state and IP; last HTTP/IPP status; SSC counters from `board_stats()`; the attribute dump from phase 3; trace text only if a trace buffer is currently held, truncated to 4 KB. Unknown server fields on the response are ignored. The only required response is HTTP 2xx; store nothing from the body.
+- The journal is v4. `report_email[64]` is appended at offset 255. v1–v3 records still load, with the email empty. The URL is fixed at `https://iwprint.ositis.lv/report`. The bearer token is not a setting; the build embeds [tools/diag-inbox/token](../tools/diag-inbox/token).
+- Console: `report email [addr]`, `report send [addr]`. An address must contain one `@`, no spaces, and be at most 63 characters.
+- `report send` builds one JSON object, schema 1, and POSTs it with `Content-Type: application/json` and `Authorization: Bearer <token>` over the existing TLS transport (slot 1). Refuse when the email is empty. The server certificate is not checked, same as a printer.
+- JSON contents are the phase 5 diagnostic pages, plus `schema` and `email`: build, git hash, uptime; config with `psk` omitted; net state and IP; last HTTP/IPP status; SSC counters from `board_stats()`; the printer discovery record from phase 5; trace text only if a trace buffer is currently held, truncated to 4 KB. Unknown server fields on the response are ignored. The only required response is HTTP 2xx; store nothing from the body.
 - Groundwork, not a portal: the schema field and a stable key set are the extension point. Do not add a "suggested config" applier.
-- Add one diagnostics-menu item to the phase 5 program: 4 send report (asks for email only if unset). The on-screen pages stay as they are.
+- On the diagnostic pages, `P` prints that text as its own sheet and `S` asks for the email (Return keeps the stored one) and sends.
 
-Inbox, new directory `tools/diag-inbox/`:
+Inbox: [tools/diag-inbox/](../tools/diag-inbox/).
 
-- One Python 3 program, stdlib only (`http.server` + `ssl`). Bind address and cert/key paths are arguments. Check `Authorization: Bearer <token>` against a file. Write each body to `inbox/<utc-date>/<id>.json` and append a one-line index (time, email, build, printer model). Reply `{"schema":1,"id":"<id>"}`.
-- README in that directory: how to run it on Linux or macOS, how to point the card at it, and that this is not the future driver portal.
+- One Python 3 program, stdlib only (`http.server` + `ssl`). Bind address and cert/key paths are arguments. Check `Authorization: Bearer <token>` against `token`. Write each body to `inbox/<utc-date>/<id>.json` and append a one-line index (time, email, build, printer model). Reply `{"schema":1,"id":"<id>"}`.
+- README in that directory: how to run it on Linux or macOS, how to point the card at it, and that this is not a driver portal.
 
 Host test: JSON builder redacts `psk` and includes email. Do not require a live TLS server in ctest.
 

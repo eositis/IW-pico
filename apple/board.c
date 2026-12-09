@@ -32,8 +32,20 @@ SOFTWARE.
 #include "board.h"
 
 extern const __attribute__((aligned(4))) uint8_t firmware[];
+extern const __attribute__((aligned(4))) uint8_t panel_rom[];
 
 static volatile bool active;
+/* Core 0 arms; the next $CFFF (core 1) promotes. Offsets >= $700 stay
+ * the stock slot page, so the output entry and the epilogue never change. */
+static volatile uint32_t rom_arm;
+static volatile uint32_t rom_bank;
+
+void board_arm_panel_rom(void) { rom_arm = 1; }
+
+void board_use_printer_rom(void) {
+    rom_arm = 0;
+    rom_bank = 0;
+}
 
 static volatile uint32_t ser_command;
 static volatile uint32_t ser_control;
@@ -58,6 +70,8 @@ static volatile uint8_t mask = bits[0b00];
 static void __time_critical_func(reset)(bool asserted) {
     if (asserted) {
         active = false;
+        rom_arm = 0;
+        rom_bank = 0;
         stats.resets++;
 
         multicore_fifo_drain();
@@ -202,7 +216,11 @@ void __time_critical_func(board)(void) {
                 a2pico_putdata(firmware[addr | 0x0700]);
                 stats.sel_seen[(addr & 0xFF) >> 3] = 1;
             } else if (active && (addr != 0x0FFF)) {  // IOSTRB
-                a2pico_putdata(firmware[addr & 0x07FF]);
+                uint16_t off = addr & 0x07FF;
+                const uint8_t *rom = firmware;
+                if (rom_bank && off < 0x700)
+                    rom = panel_rom;
+                a2pico_putdata(rom[off]);
                 stats.strb_seen[(addr & 0x7FF) >> 3] = 1;
             }
         } else {
@@ -217,6 +235,10 @@ void __time_critical_func(board)(void) {
             active = true;
         } else if (addr == 0x0FFF) {
             active = false;
+            if (rom_arm) {
+                rom_bank = 1;
+                rom_arm = 0;
+            }
         }
     }
 }

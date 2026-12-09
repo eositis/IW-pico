@@ -204,6 +204,128 @@ int main() {
         CHECK(!strcmp(a.model, "EPSON ET-4850"));
         CHECK(!strcmp(a.formats, "image/pwg-raster, image/jpeg"));
         CHECK(!strcmp(a.pwg, "sgray_8, srgb_8"));
+
+        /* Identity, firmware, loaded media, and protocol subsets. */
+        Bld rich;
+        rich.hdr();
+        rich.u8(0x04);
+        rich.attr(0x42, "printer-make-and-model", "EPSON ET-4850 Series");
+        rich.attr(0x42, "printer-name", "ET-4850");
+        rich.attr(0x41, "printer-info", "kitchen");
+        rich.attr(0x41, "printer-device-id",
+                  "MFG:EPSON;MDL:ET-4850 Series;CMD:ESCPL2,PCL;");
+        rich.attr(0x45, "printer-uuid", "urn:uuid:et-4850");
+        rich.attr(0x42, "printer-firmware-name", "Epson");
+        {
+            uint8_t oct[4] = {1, 2, 3, 4};
+            rich.u8(0x30);
+            rich.u16(static_cast<unsigned>(strlen("printer-firmware-version")));
+            const char *fn = "printer-firmware-version";
+            rich.b.insert(rich.b.end(), fn, fn + strlen(fn));
+            rich.u16(4);
+            rich.b.insert(rich.b.end(), oct, oct + 4);
+        }
+        rich.attr(0x41, "printer-firmware-string-version", "01.02.03");
+        rich.attr(0x44, "media-ready", "na_letter_8.5x11in");
+        rich.attr(0x44, "media-default", "na_letter_8.5x11in");
+        rich.attr(0x44, "ipp-versions-supported", "1.1");
+        rich.attr(0x44, "", "2.0");
+        rich.attr(0x44, "ipp-features-supported", "ipp-everywhere");
+        rich.attr(0x44, "uri-security-supported", "none");
+        rich.attr(0x44, "", "tls");
+        rich.attr(0x44, "print-color-mode-supported", "color");
+        rich.attr(0x44, "", "monochrome");
+        {
+            rich.u8(0x23);
+            const char *sn = "printer-state";
+            rich.u16(static_cast<unsigned>(strlen(sn)));
+            rich.b.insert(rich.b.end(), sn, sn + strlen(sn));
+            rich.u16(4);
+            rich.u32(3);
+            rich.u8(0x22);
+            const char *an = "printer-is-accepting-jobs";
+            rich.u16(static_cast<unsigned>(strlen(an)));
+            rich.b.insert(rich.b.end(), an, an + strlen(an));
+            rich.u16(1);
+            rich.u8(1);
+            rich.u8(0x22);
+            const char *cn = "color-supported";
+            rich.u16(static_cast<unsigned>(strlen(cn)));
+            rich.b.insert(rich.b.end(), cn, cn + strlen(cn));
+            rich.u16(1);
+            rich.u8(1);
+            rich.u8(0x21);
+            const char *pn = "pages-per-minute";
+            rich.u16(static_cast<unsigned>(strlen(pn)));
+            rich.b.insert(rich.b.end(), pn, pn + strlen(pn));
+            rich.u16(4);
+            rich.u32(15);
+            rich.u8(0x23);
+            const char *on = "operations-supported";
+            rich.u16(static_cast<unsigned>(strlen(on)));
+            rich.b.insert(rich.b.end(), on, on + strlen(on));
+            rich.u16(4);
+            rich.u32(0x0002);
+            rich.u8(0x23);
+            rich.u16(0);
+            rich.u16(4);
+            rich.u32(0x000B);
+            rich.u8(0x32);
+            const char *rn = "pwg-raster-document-resolution-supported";
+            rich.u16(static_cast<unsigned>(strlen(rn)));
+            rich.b.insert(rich.b.end(), rn, rn + strlen(rn));
+            rich.u16(9);
+            rich.u32(360);
+            rich.u32(360);
+            rich.u8(3);
+        }
+        rich.u8(0x03);
+        iw_ipp_attrs richA{};
+        CHECK(iw_ipp_walk_attrs(rich.b.data(), rich.b.size(), &richA));
+        CHECK(!strcmp(richA.model, "EPSON ET-4850 Series"));
+        CHECK(!strcmp(richA.device_id,
+                      "MFG:EPSON;MDL:ET-4850 Series;CMD:ESCPL2,PCL;"));
+        CHECK(!strcmp(richA.fw_name, "Epson"));
+        CHECK(!strcmp(richA.fw_version, "01.02.03"));
+        CHECK(!strcmp(richA.media_ready, "na_letter_8.5x11in"));
+        CHECK(!strcmp(richA.ipp_versions, "1.1, 2.0"));
+        CHECK(!strcmp(richA.ipp_features, "ipp-everywhere"));
+        CHECK(!strcmp(richA.security, "none, tls"));
+        CHECK(!strcmp(richA.color_modes, "color, monochrome"));
+        CHECK(richA.state == 3);
+        CHECK(richA.accepting == 1);
+        CHECK(richA.color == 1);
+        CHECK(richA.ppm == 15);
+        CHECK(!strcmp(richA.operations, "2, 11"));
+        CHECK(!strcmp(richA.pwg_res, "360 x 360 dpi"));
+        char shown[1024];
+        size_t shownN = iw_ipp_format_discovery(&richA, shown, sizeof shown);
+        CHECK(shownN > 0 && shownN < sizeof shown);
+        CHECK(strstr(shown, "make-model EPSON ET-4850 Series"));
+        CHECK(strstr(shown, "firmware-ver 01.02.03"));
+        CHECK(strstr(shown, "media-ready na_letter_8.5x11in"));
+        CHECK(strstr(shown, "state idle (3)"));
+        CHECK(strstr(shown, "operations 2, 11"));
+        CHECK(strstr(shown, "pwg-res 360 x 360 dpi"));
+
+        /* Octet firmware when the printer sent no string version. */
+        Bld fw;
+        fw.hdr();
+        fw.u8(0x04);
+        {
+            uint8_t oct[4] = {1, 2, 3, 4};
+            fw.u8(0x30);
+            const char *fn = "printer-firmware-version";
+            fw.u16(static_cast<unsigned>(strlen(fn)));
+            fw.b.insert(fw.b.end(), fn, fn + strlen(fn));
+            fw.u16(4);
+            fw.b.insert(fw.b.end(), oct, oct + 4);
+        }
+        fw.u8(0x03);
+        iw_ipp_attrs fwA{};
+        CHECK(iw_ipp_walk_attrs(fw.b.data(), fw.b.size(), &fwA));
+        CHECK(!strcmp(fwA.fw_version, "1.2.3.4"));
+
         char chosen[128];
         CHECK(iw_ipp_pick_queue(&a, "ipp://192.168.0.243:631/ipp/printer",
                                 chosen, sizeof chosen));
@@ -221,7 +343,7 @@ int main() {
                                 sizeof chosen));
         CHECK(!strcmp(chosen, "ipp://192.168.0.243:631/ipp"));
 
-        /* Bytes past 2048 are not a queue, even if they name one. */
+        /* Bytes past the capture cap are not a queue, even if they name one. */
         Bld early;
         early.hdr();
         early.u8(0x04);
@@ -230,9 +352,9 @@ int main() {
         early.u16(6);
         const char marker[] = "marker";
         early.b.insert(early.b.end(), marker, marker + 6);
-        early.u16(2048);
+        early.u16(IW_IPP_CAPTURE_MAX);
         std::vector<uint8_t> longb = early.b;
-        longb.resize(longb.size() + 2048, 'x');
+        longb.resize(longb.size() + IW_IPP_CAPTURE_MAX, 'x');
         longb.push_back(0x45);
         longb.push_back(0);
         longb.push_back(21);

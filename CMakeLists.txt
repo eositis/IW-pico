@@ -13,10 +13,12 @@ if(IW_PICO_FIRMWARE)
   # (PIO sources + generated headers) once the project exists.
   add_subdirectory(pico/a2pico a2pico_build)
 
-  # RP2350A + radio, 4 MB QSPI: exactly the a2pico Lite W.  The SDK's stock
-  # pico2_w header matches; a2pico's vendored a2pico2.h is kept for parity.
+  # Board header is pico/a2pico/boards/a2pico2.h (2 MB). Oliver's other
+  # a2pico firmwares store Wi-Fi credentials at the end of a 2 MB map, and
+  # the RP2354B only has 2 MB. The Lite W's extra flash is left unused.
   # Must precede pico_sdk_import.cmake, which caches the pico/rp2040 default.
-  set(PICO_BOARD pico2_w CACHE STRING "Board type")
+  # FORCE: an existing build directory may still have pico2_w cached.
+  set(PICO_BOARD a2pico2 CACHE STRING "Board type" FORCE)
   set(PICO_PLATFORM rp2350 CACHE STRING "Chip type")
 
   include(pico_sdk_import.cmake)
@@ -34,9 +36,11 @@ if(IW_PICO_FIRMWARE)
   add_executable(iw-pico
     pico/main.cpp
     pico/console.c
+    pico/panel.cpp
     pico/flash_store.c
     apple/board.c
     apple/incbin.S
+    ${CMAKE_CURRENT_BINARY_DIR}/panel/blob.S
     iwcore/imagewriter.cpp
     iwcore/glyphs.cpp
     iwcore/bandpaper.cpp
@@ -46,7 +50,10 @@ if(IW_PICO_FIRMWARE)
     net/jobstream.cpp
     net/lwip_transport.cpp
     net/mdns_browse.c
-    cfg/cfg.c)
+    apple2/panel/page.c
+    apple2/trigger.c
+    cfg/cfg.c
+    report/report.c)
   target_include_directories(iw-pico PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 
   # ---- build stamp -------------------------------------------------------
@@ -87,8 +94,18 @@ if(IW_PICO_FIRMWARE)
   if(NOT EXISTS ${IW_GEN_DIR}/.relink)
     file(TOUCH ${IW_GEN_DIR}/.relink)
   endif()
+  set(IW_TOKEN_FILE ${CMAKE_CURRENT_LIST_DIR}/tools/diag-inbox/token)
+  add_custom_command(
+    OUTPUT ${IW_GEN_DIR}/iw_report_token.h
+    COMMAND ${CMAKE_COMMAND}
+            -DTOKEN_FILE=${IW_TOKEN_FILE}
+            -DOUT=${IW_GEN_DIR}/iw_report_token.h
+            -P ${CMAKE_CURRENT_LIST_DIR}/scripts/embed_token.cmake
+    DEPENDS ${IW_TOKEN_FILE}
+            ${CMAKE_CURRENT_LIST_DIR}/scripts/embed_token.cmake
+    VERBATIM)
   set_source_files_properties(pico/main.cpp PROPERTIES
-    OBJECT_DEPENDS ${IW_GEN_DIR}/.relink)
+    OBJECT_DEPENDS "${IW_GEN_DIR}/.relink;${IW_GEN_DIR}/iw_report_token.h")
   target_include_directories(iw-pico PRIVATE ${IW_GEN_DIR})
   add_custom_command(TARGET iw-pico POST_BUILD
     COMMAND ${CMAKE_COMMAND} ${IW_STAMP_ARGS} -P ${IW_STAMP_SCRIPT}
@@ -106,6 +123,50 @@ if(IW_PICO_FIRMWARE)
   set_source_files_properties(apple/incbin.S PROPERTIES
     COMPILE_OPTIONS "-I${CMAKE_CURRENT_LIST_DIR}/apple"
     OBJECT_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/apple/341-0065-A.bin)
+
+  # Panel bootstrap ($C800) and the program it loads at $9000. ca65, not a
+  # disk file: both images are linked into the UF2.
+  set(PANEL_DIR ${CMAKE_CURRENT_BINARY_DIR}/panel)
+  file(MAKE_DIRECTORY ${PANEL_DIR})
+  find_program(IW_CA65 ca65 REQUIRED)
+  find_program(IW_LD65 ld65 REQUIRED)
+  add_custom_command(
+    OUTPUT ${PANEL_DIR}/panel_rom.bin ${PANEL_DIR}/panel_app.bin
+    COMMAND ${IW_CA65} --cpu 6502 -o ${PANEL_DIR}/rom.o
+            ${CMAKE_CURRENT_LIST_DIR}/apple2/panel/rom.s
+    COMMAND ${IW_LD65} -C ${CMAKE_CURRENT_LIST_DIR}/apple2/panel/rom.cfg
+            -o ${PANEL_DIR}/panel_rom.bin ${PANEL_DIR}/rom.o
+    COMMAND ${IW_CA65} --cpu 6502 -o ${PANEL_DIR}/app.o
+            ${CMAKE_CURRENT_LIST_DIR}/apple2/panel/panel.s
+    COMMAND ${IW_LD65} -C ${CMAKE_CURRENT_LIST_DIR}/apple2/panel/app.cfg
+            -o ${PANEL_DIR}/panel_app.bin ${PANEL_DIR}/app.o
+    DEPENDS
+      ${CMAKE_CURRENT_LIST_DIR}/apple2/panel/rom.s
+      ${CMAKE_CURRENT_LIST_DIR}/apple2/panel/panel.s
+      ${CMAKE_CURRENT_LIST_DIR}/apple2/panel/rom.cfg
+      ${CMAKE_CURRENT_LIST_DIR}/apple2/panel/app.cfg
+    VERBATIM)
+  file(WRITE ${PANEL_DIR}/blob.S
+".section .time_critical.panel_rom
+.global panel_rom
+.type panel_rom, %object
+.balign 4
+panel_rom:
+.incbin \"${PANEL_DIR}/panel_rom.bin\"
+.global panel_rom_end
+panel_rom_end:
+
+.section .rodata
+.global panel_app
+.type panel_app, %object
+.balign 4
+panel_app:
+.incbin \"${PANEL_DIR}/panel_app.bin\"
+.global panel_app_end
+panel_app_end:
+")
+  set_source_files_properties(${PANEL_DIR}/blob.S PROPERTIES
+    OBJECT_DEPENDS "${PANEL_DIR}/panel_rom.bin;${PANEL_DIR}/panel_app.bin")
 
   target_link_libraries(iw-pico PRIVATE
     a2pico
@@ -158,7 +219,10 @@ else()
     net/http_ipp.cpp
     net/jobstream.cpp
     net/mdns_browse.c
-    cfg/cfg.c)
+    apple2/panel/page.c
+    apple2/trigger.c
+    cfg/cfg.c
+    report/report.c)
   target_include_directories(iwcore PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 
   enable_testing()  # must precede add_subdirectory for CTest to see tests

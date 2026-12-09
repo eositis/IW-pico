@@ -10,9 +10,9 @@
  *   off 8   u32 sequence (monotonic, wrap-safe compare)
  *   off 12  payload
  *   off 12+len  u32 CRC-32 of bytes [0, 12+len) -- the CRC trails the
- *               payload, so v1/v2 records (len 251, CRC at 263) stay
- *               readable while v3 records (len 255, CRC at 267) exist;
- *               the program length is padded to 512 B.
+ *               payload, so older records stay readable: v1/v2 len 251
+ *               (CRC at 263), v3 len 255 (CRC at 267), v4 len 319
+ *               (CRC at 331). The program length is padded to 512 B.
  *
  * Hardware independent: the flash is reached through iw_flash_if so the
  * store is unit-testable on the host against a RAM mock with real NOR-bit
@@ -27,11 +27,11 @@
 extern "C" {
 #endif
 
-/* Alternate flash sectors holding the settings records. Chosen to stay
- * clear of a2pico's own credentials sector at
- * PICO_FLASH_SIZE_BYTES - 2*FLASH_SECTOR_SIZE (0x3FE000 on the 4 MB
- * pico2_w; 0x1FE000 on a 2 MB part, which iw-pico does not target).
- * Exposed for tests; the firmware writes nothing else here. */
+/* Alternate flash sectors for everything except the SSID and passphrase.
+ * The firmware is built as board a2pico2, so a2pico's shared Wi-Fi record
+ * is the second-to-last sector of a 2 MB part (0x1FE000). These two
+ * sectors sit immediately below it. The last sector (0x1FF000) stays free
+ * for RP2350-E10. Exposed for tests; the firmware writes nothing else here. */
 #define IW_CFG_SEC_A 0x1FC000u
 #define IW_CFG_SEC_B 0x1FD000u
 #define IW_CFG_SEC_SIZE 4096u
@@ -64,6 +64,7 @@ typedef struct iw_cfg {
     uint8_t auto_lf;      /* auto line feed after CR (DIP SW1-7)        */
     uint16_t idle_flush_s;/* flush a partial page after N idle seconds  */
     uint16_t rollback_rows; /* 0 = auto                                 */
+    char report_email[64];/* diagnostic report address; "" = unset     */
 } iw_cfg;
 
 void iw_cfg_default(iw_cfg *c);

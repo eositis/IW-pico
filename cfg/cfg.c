@@ -5,9 +5,10 @@
 /* ---- record layout ----------------------------------------------------- */
 
 #define MAGIC 0x43505749u /* 'I','W','P','C' little-endian */
-#define VER 3  /* v3: added the manual DNS resolver.  v1 records migrate
+#define VER 4  /* v4: report_email[64] appended at offset 255.
+                * v3 added the manual DNS resolver. v1 records migrate
                 * once on load (240 -> 300 dpi, see iw_cfg_load); v1 and
-                * v2 simply lack the field and load it as 0. */
+                * v2 simply lack dns and load it as 0. v3 lacks the email. */
 #define VER_MIN 1
 #define REC_HDR 12  /* magic, ver:len, seq */
 /* CRC trails the payload; the program length is padded to one flash page
@@ -15,9 +16,8 @@
 #define CRC_OFF (REC_HDR + P_LEN) /* position in a current-version record */
 #define REC_BYTES (CRC_OFF + 4)
 #define REC_SIZE 512
-/* Placed below the last two 4 KiB sectors: a2pico itself keeps its Wi-Fi
- * credential record at PICO_FLASH_SIZE_BYTES - 2*4096, and those sectors
- * must stay clear on both the 2 MB and 4 MB A2Pico2 flash parts. */
+/* Immediately below a2pico's shared Wi-Fi sector. On the a2pico2 2 MB
+ * map that sector is 0x1FE000; these two are 0x1FC000 and 0x1FD000. */
 #define SEC_A IW_CFG_SEC_A
 #define SEC_B IW_CFG_SEC_B
 #define SEC_SIZE IW_CFG_SEC_SIZE
@@ -38,8 +38,10 @@
 #define P_IDLE 247
 #define P_ROLLBACK 249
 #define P_DNS 251     /* v3; v1/v2 records end at 251 and load dns as 0 */
+#define P_EMAIL 255   /* v4; v1..v3 records end here and load "" */
 #define P_LEN_V2 251  /* payload length written by v1/v2 firmware */
-#define P_LEN 255
+#define P_LEN_V3 255  /* payload length written by v3 firmware */
+#define P_LEN 319     /* 255 + report_email[64] */
 
 /* ---- little-endian helpers --------------------------------------------- */
 
@@ -105,10 +107,11 @@ static void serialize(const iw_cfg *c, uint8_t *pl) {
     p16(pl + P_IDLE, c->idle_flush_s);
     p16(pl + P_ROLLBACK, c->rollback_rows);
     p32(pl + P_DNS, c->dns);
+    putStr(pl + P_EMAIL, c->report_email, 64);
 }
 
 static bool deserialize(const uint8_t *pl, uint16_t len, iw_cfg *c) {
-    if (len != P_LEN && len != P_LEN_V2)  /* v1/v2 payload: no dns field */
+    if (len != P_LEN && len != P_LEN_V3 && len != P_LEN_V2)
         return false;
     iw_cfg_default(c);
     getStr(c->ssid, pl + P_SSID, 33);
@@ -125,7 +128,10 @@ static bool deserialize(const uint8_t *pl, uint16_t len, iw_cfg *c) {
     c->auto_lf = pl[P_AUTOLF];
     c->idle_flush_s = g16(pl + P_IDLE);
     c->rollback_rows = g16(pl + P_ROLLBACK);
-    c->dns = len == P_LEN ? g32(pl + P_DNS) : 0;
+    if (len >= P_LEN_V3)
+        c->dns = g32(pl + P_DNS);
+    if (len >= P_LEN)
+        getStr(c->report_email, pl + P_EMAIL, 64);
     /* sanity: reject nonsense values rather than propagate them */
     if (c->page_size > 1 || c->color_mode > 1 || c->pwg_color > 2)
         return false;
@@ -156,7 +162,8 @@ bool iw_cfg_eq(const iw_cfg *a, const iw_cfg *b) {
            a->dpi == b->dpi && a->color_mode == b->color_mode &&
            a->pwg_color == b->pwg_color && a->auto_lf == b->auto_lf &&
            a->idle_flush_s == b->idle_flush_s &&
-           a->rollback_rows == b->rollback_rows && a->dns == b->dns;
+           a->rollback_rows == b->rollback_rows && a->dns == b->dns &&
+           !strcmp(a->report_email, b->report_email);
 }
 
 /* ---- sector scan -------------------------------------------------------- */
@@ -170,7 +177,8 @@ typedef struct {
 } Rec;
 
 static bool readSector(const iw_flash_if *f, uint32_t base, Rec *out) {
-    uint8_t buf[REC_BYTES];
+    /* Static: core 0's stack is 2 KB, and a v4 record is 335 bytes. */
+    static uint8_t buf[REC_BYTES];
     memset(out, 0, sizeof(*out));
     if (!f->read || !f->read(f->ctx, base, buf, sizeof(buf)))
         return false;
@@ -180,9 +188,9 @@ static bool readSector(const iw_flash_if *f, uint32_t base, Rec *out) {
     if (ver < VER_MIN || ver > VER)
         return false;
     uint16_t len = g16(buf + 6);
-    /* v1/v2 records (len 251) and v3 records (len 255) both load; the CRC
+    /* v1/v2 (len 251), v3 (len 255), and v4 (len 319) all load. The CRC
      * sits right behind the payload the record itself declares. */
-    if (len != P_LEN && len != P_LEN_V2)
+    if (len != P_LEN && len != P_LEN_V3 && len != P_LEN_V2)
         return false;
     uint16_t cpos = (uint16_t)(REC_HDR + len);
     if (crc32(buf, cpos) != g32(buf + cpos))
@@ -202,7 +210,7 @@ static bool newer(uint32_t a, uint32_t b) {
 
 bool iw_cfg_load(const iw_flash_if *f, iw_cfg *c) {
     iw_cfg_default(c);
-    Rec a, b;
+    static Rec a, b;  /* off the 2 KB core-0 stack; not reentered */
     bool va = readSector(f, SEC_A, &a);
     bool vb = readSector(f, SEC_B, &b);
     const Rec *best = NULL;
@@ -232,7 +240,8 @@ bool iw_cfg_load(const iw_flash_if *f, iw_cfg *c) {
 }
 
 bool iw_cfg_save(const iw_flash_if *f, const iw_cfg *c) {
-    Rec a, b;
+    static Rec a, b;
+    static uint8_t rec[REC_SIZE];
     bool va = readSector(f, SEC_A, &a);
     bool vb = readSector(f, SEC_B, &b);
     uint32_t seq = 1;
@@ -255,7 +264,6 @@ bool iw_cfg_save(const iw_flash_if *f, const iw_cfg *c) {
     else
         target = newer(a.seq, b.seq) ? SEC_B : SEC_A;
 
-    uint8_t rec[REC_SIZE];
     memset(rec, 0, sizeof(rec));
     p32(rec + 0, MAGIC);
     p16(rec + 4, VER);

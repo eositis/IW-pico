@@ -66,9 +66,12 @@ Requires the [Pico Pico SDK](https://github.com/raspberrypi/pico-sdk)
 # firmware (UF2)
 cmake -B build-firmware -G Ninja \
       -DPICO_SDK_PATH=$HOME/pico-sdk \
-      -DPICO_BOARD=pico2_w -DIW_PICO_FIRMWARE=ON
+      -DPICO_BOARD=a2pico2 -DIW_PICO_FIRMWARE=ON
 cmake --build build-firmware
 # → build-firmware/iw-pico.uf2 : hold BOOTSEL, plug in USB, drop the file
+# a2pico2 fixes the flash map at 2 MB. The SSID and passphrase then sit in
+# the same sector as Oliver Schmidt's other a2pico firmwares. The program
+# image is about 672 KB, so it also fits the RP2354B.
 
 # host build: same engine + tests, no hardware needed
 cmake -B build-host
@@ -89,7 +92,9 @@ number, the UTC build date and the short git hash for the next one.
 `BUILD_NUM` therefore always names the last artifact that really built;
 no-op or interrupted builds burn nothing. The boot banner, `status` and
 the Apple II `ESC ~ S` status page all carry the stamp, so any printed
-sheet identifies the exact firmware that produced it. The counter is a
+sheet identifies the exact firmware that produced it. `ESC ~ P` opens
+the control panel that is stored on the card; nothing extra has to be
+copied onto a ProDOS disk. The counter is a
 tracked file and changes on each firmware build — commit it together
 with the work it was built from.
 

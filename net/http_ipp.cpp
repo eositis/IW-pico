@@ -378,6 +378,114 @@ void appendText(char *dst, size_t cap, const uint8_t *v, size_t n) {
     dst[len] = '\0';
 }
 
+void appendStr(char *dst, size_t cap, const char *s) {
+    appendText(dst, cap, reinterpret_cast<const uint8_t *>(s), std::strlen(s));
+}
+
+int32_t ippI32(const uint8_t *v, size_t n) {
+    if (n != 4)
+        return 0;
+    return (int32_t)((uint32_t)v[0] << 24 | (uint32_t)v[1] << 16 |
+                     (uint32_t)v[2] << 8 | v[3]);
+}
+
+/* printer-firmware-version is an octetString. Up to four bytes become
+ * "1.2.3.4"; a longer value is hex. */
+void appendOctets(char *dst, size_t cap, const uint8_t *v, size_t n) {
+    char tmp[48];
+    size_t pos = 0;
+    if (n >= 1 && n <= 4) {
+        for (size_t i = 0; i < n && pos + 4 < sizeof tmp; i++) {
+            if (i)
+                tmp[pos++] = '.';
+            pos += (size_t)std::snprintf(tmp + pos, sizeof tmp - pos, "%u", v[i]);
+        }
+    } else {
+        for (size_t i = 0; i < n && pos + 3 < sizeof tmp; i++)
+            pos += (size_t)std::snprintf(tmp + pos, sizeof tmp - pos, "%02x", v[i]);
+    }
+    tmp[pos] = '\0';
+    appendStr(dst, cap, tmp);
+}
+
+void appendResolution(char *dst, size_t cap, const uint8_t *v, size_t n) {
+    if (n < 9)
+        return;
+    int32_t x = ippI32(v, 4);
+    int32_t y = ippI32(v + 4, 4);
+    const char *unit = v[8] == 3 ? "dpi" : v[8] == 4 ? "dpcm" : "";
+    char tmp[32];
+    std::snprintf(tmp, sizeof tmp, "%ld x %ld%s%s", (long)x, (long)y,
+                  unit[0] ? " " : "", unit);
+    appendStr(dst, cap, tmp);
+}
+
+void noteText(iw_ipp_attrs *out, const char *name, int nameLen,
+              const uint8_t *v, size_t n) {
+    if (nameIs(name, nameLen, "printer-uri-supported")) {
+        if (out->nuri < IW_IPP_URI_MAX && n < 128) {
+            std::memcpy(out->uri[out->nuri], v, n);
+            out->uri[out->nuri][n] = '\0';
+            out->nuri++;
+        }
+    } else if (nameIs(name, nameLen, "printer-make-and-model")) {
+        if (out->model[0] == '\0')
+            appendText(out->model, sizeof out->model, v, n);
+    } else if (nameIs(name, nameLen, "printer-name"))
+        appendText(out->name, sizeof out->name, v, n);
+    else if (nameIs(name, nameLen, "printer-info"))
+        appendText(out->info, sizeof out->info, v, n);
+    else if (nameIs(name, nameLen, "printer-device-id"))
+        appendText(out->device_id, sizeof out->device_id, v, n);
+    else if (nameIs(name, nameLen, "printer-uuid"))
+        appendText(out->uuid, sizeof out->uuid, v, n);
+    else if (nameIs(name, nameLen, "printer-dns-sd-name"))
+        appendText(out->dns_sd, sizeof out->dns_sd, v, n);
+    else if (nameIs(name, nameLen, "printer-firmware-name"))
+        appendText(out->fw_name, sizeof out->fw_name, v, n);
+    else if (nameIs(name, nameLen, "printer-firmware-string-version")) {
+        out->fw_version[0] = '\0';
+        appendText(out->fw_version, sizeof out->fw_version, v, n);
+    } else if (nameIs(name, nameLen, "media-ready"))
+        appendText(out->media_ready, sizeof out->media_ready, v, n);
+    else if (nameIs(name, nameLen, "media-default"))
+        appendText(out->media_default, sizeof out->media_default, v, n);
+    else if (nameIs(name, nameLen, "media-supported"))
+        appendText(out->media_supported, sizeof out->media_supported, v, n);
+    else if (nameIs(name, nameLen, "document-format-supported"))
+        appendText(out->formats, sizeof out->formats, v, n);
+    else if (nameIs(name, nameLen, "document-format-preferred"))
+        appendText(out->format_preferred, sizeof out->format_preferred, v, n);
+    else if (nameIs(name, nameLen, "pwg-raster-document-type-supported"))
+        appendText(out->pwg, sizeof out->pwg, v, n);
+    else if (nameIs(name, nameLen, "ipp-versions-supported"))
+        appendText(out->ipp_versions, sizeof out->ipp_versions, v, n);
+    else if (nameIs(name, nameLen, "ipp-features-supported"))
+        appendText(out->ipp_features, sizeof out->ipp_features, v, n);
+    else if (nameIs(name, nameLen, "uri-security-supported"))
+        appendText(out->security, sizeof out->security, v, n);
+    else if (nameIs(name, nameLen, "uri-authentication-supported"))
+        appendText(out->auth, sizeof out->auth, v, n);
+    else if (nameIs(name, nameLen, "print-color-mode-supported"))
+        appendText(out->color_modes, sizeof out->color_modes, v, n);
+    else if (nameIs(name, nameLen, "print-color-mode-default"))
+        appendText(out->color_default, sizeof out->color_default, v, n);
+    else if (nameIs(name, nameLen, "sides-supported"))
+        appendText(out->sides, sizeof out->sides, v, n);
+    else if (nameIs(name, nameLen, "compression-supported"))
+        appendText(out->compression, sizeof out->compression, v, n);
+    else if (nameIs(name, nameLen, "pdf-versions-supported"))
+        appendText(out->pdf_versions, sizeof out->pdf_versions, v, n);
+    else if (nameIs(name, nameLen, "printer-state-reasons"))
+        appendText(out->state_reasons, sizeof out->state_reasons, v, n);
+    else if (nameIs(name, nameLen, "charset-supported"))
+        appendText(out->charset, sizeof out->charset, v, n);
+    else if (nameIs(name, nameLen, "natural-language-configured"))
+        appendText(out->language, sizeof out->language, v, n);
+    else if (nameIs(name, nameLen, "printer-kind"))
+        appendText(out->kind, sizeof out->kind, v, n);
+}
+
 // A queue path, not the printer-object path: "/ipp/print" matches,
 // "/ipp/printer" does not.
 bool pathHasPrint(const char *uri) {
@@ -400,6 +508,10 @@ extern "C" bool iw_ipp_walk_attrs(const uint8_t *body, size_t len,
     if (!out)
         return false;
     std::memset(out, 0, sizeof *out);
+    out->accepting = -1;
+    out->color = -1;
+    out->ppm = -1;
+    out->ppm_color = -1;
     if (!body)
         return false;
     size_t lim = len < IW_IPP_CAPTURE_MAX ? len : IW_IPP_CAPTURE_MAX;
@@ -438,25 +550,114 @@ extern "C" bool iw_ipp_walk_attrs(const uint8_t *body, size_t len,
             break;
         const uint8_t *val = body + i;
         i += vlen;
-        // String-ish value tags (text, name, keyword, uri, mime, charset).
-        if (tag < 0x40 || tag > 0x5F || vlen == 0 || nameLen == 0)
+        if (nameLen == 0 || vlen == 0)
             continue;
-        if (nameIs(name, nameLen, "printer-uri-supported")) {
-            if (out->nuri < IW_IPP_URI_MAX && vlen < 128) {
-                std::memcpy(out->uri[out->nuri], val, vlen);
-                out->uri[out->nuri][vlen] = '\0';
-                out->nuri++;
-            }
-        } else if (nameIs(name, nameLen, "printer-make-and-model")) {
-            if (out->model[0] == '\0')
-                appendText(out->model, sizeof out->model, val, vlen);
-        } else if (nameIs(name, nameLen, "document-format-supported")) {
-            appendText(out->formats, sizeof out->formats, val, vlen);
-        } else if (nameIs(name, nameLen, "pwg-raster-document-type-supported")) {
-            appendText(out->pwg, sizeof out->pwg, val, vlen);
+        if (tag >= 0x40 && tag <= 0x5F) {
+            noteText(out, name, nameLen, val, vlen);
+            continue;
         }
+        if (tag == 0x21 && nameIs(name, nameLen, "pages-per-minute"))
+            out->ppm = (int)ippI32(val, vlen);
+        else if (tag == 0x21 && nameIs(name, nameLen, "pages-per-minute-color"))
+            out->ppm_color = (int)ippI32(val, vlen);
+        else if (tag == 0x22 && nameIs(name, nameLen, "printer-is-accepting-jobs") &&
+                 vlen == 1)
+            out->accepting = val[0] ? 1 : 0;
+        else if (tag == 0x22 && nameIs(name, nameLen, "color-supported") && vlen == 1)
+            out->color = val[0] ? 1 : 0;
+        else if (tag == 0x23 && nameIs(name, nameLen, "printer-state"))
+            out->state = (int)ippI32(val, vlen);
+        else if (tag == 0x23 && nameIs(name, nameLen, "operations-supported")) {
+            char num[16];
+            std::snprintf(num, sizeof num, "%ld", (long)ippI32(val, vlen));
+            appendStr(out->operations, sizeof out->operations, num);
+        } else if (tag == 0x30 && nameIs(name, nameLen, "printer-firmware-version") &&
+                   out->fw_version[0] == '\0')
+            appendOctets(out->fw_version, sizeof out->fw_version, val, vlen);
+        else if (tag == 0x32 &&
+                 nameIs(name, nameLen, "pwg-raster-document-resolution-supported"))
+            appendResolution(out->pwg_res, sizeof out->pwg_res, val, vlen);
     }
     return true;
+}
+
+static size_t addLine(char *out, size_t cap, size_t pos, const char *key,
+                      const char *val) {
+    if (!val || !val[0] || pos >= cap)
+        return pos;
+    int n = std::snprintf(out + pos, cap - pos, "%s%s %s", pos ? "\n" : "", key, val);
+    if (n < 0)
+        return pos;
+    if ((size_t)n >= cap - pos)
+        return cap - 1;
+    return pos + (size_t)n;
+}
+
+extern "C" size_t iw_ipp_format_discovery(const iw_ipp_attrs *a, char *out,
+                                          size_t cap) {
+    if (!out || cap == 0)
+        return 0;
+    out[0] = '\0';
+    if (!a)
+        return 0;
+    size_t n = 0;
+    n = addLine(out, cap, n, "make-model", a->model);
+    n = addLine(out, cap, n, "printer-name", a->name);
+    n = addLine(out, cap, n, "printer-info", a->info);
+    n = addLine(out, cap, n, "device-id", a->device_id);
+    n = addLine(out, cap, n, "uuid", a->uuid);
+    n = addLine(out, cap, n, "dns-sd", a->dns_sd);
+    n = addLine(out, cap, n, "firmware", a->fw_name);
+    n = addLine(out, cap, n, "firmware-ver", a->fw_version);
+    if (a->state) {
+        const char *st = a->state == 3 ? "idle" :
+                         a->state == 4 ? "processing" :
+                         a->state == 5 ? "stopped" : "";
+        char tmp[24];
+        if (st[0])
+            std::snprintf(tmp, sizeof tmp, "%s (%d)", st, a->state);
+        else
+            std::snprintf(tmp, sizeof tmp, "%d", a->state);
+        n = addLine(out, cap, n, "state", tmp);
+    }
+    if (a->accepting >= 0)
+        n = addLine(out, cap, n, "accepting", a->accepting ? "yes" : "no");
+    n = addLine(out, cap, n, "state-reasons", a->state_reasons);
+    n = addLine(out, cap, n, "media-ready", a->media_ready);
+    n = addLine(out, cap, n, "media-default", a->media_default);
+    n = addLine(out, cap, n, "media-supported", a->media_supported);
+    n = addLine(out, cap, n, "ipp-versions", a->ipp_versions);
+    n = addLine(out, cap, n, "ipp-features", a->ipp_features);
+    n = addLine(out, cap, n, "security", a->security);
+    n = addLine(out, cap, n, "auth", a->auth);
+    n = addLine(out, cap, n, "formats", a->formats);
+    n = addLine(out, cap, n, "format-preferred", a->format_preferred);
+    n = addLine(out, cap, n, "pwg-types", a->pwg);
+    n = addLine(out, cap, n, "pwg-res", a->pwg_res);
+    n = addLine(out, cap, n, "color-modes", a->color_modes);
+    n = addLine(out, cap, n, "color-default", a->color_default);
+    if (a->color >= 0)
+        n = addLine(out, cap, n, "color-supported", a->color ? "yes" : "no");
+    n = addLine(out, cap, n, "sides", a->sides);
+    n = addLine(out, cap, n, "compression", a->compression);
+    n = addLine(out, cap, n, "pdf-versions", a->pdf_versions);
+    n = addLine(out, cap, n, "operations", a->operations);
+    n = addLine(out, cap, n, "charset", a->charset);
+    n = addLine(out, cap, n, "language", a->language);
+    n = addLine(out, cap, n, "printer-kind", a->kind);
+    if (a->ppm >= 0) {
+        char tmp[16];
+        std::snprintf(tmp, sizeof tmp, "%d", a->ppm);
+        n = addLine(out, cap, n, "ppm", tmp);
+    }
+    if (a->ppm_color >= 0) {
+        char tmp[16];
+        std::snprintf(tmp, sizeof tmp, "%d", a->ppm_color);
+        n = addLine(out, cap, n, "ppm-color", tmp);
+    }
+    for (int u = 0; u < a->nuri && u < IW_IPP_URI_MAX; u++)
+        n = addLine(out, cap, n, "uri", a->uri[u]);
+    return n;
 }
 
 extern "C" bool iw_ipp_pick_queue(const iw_ipp_attrs *attrs,

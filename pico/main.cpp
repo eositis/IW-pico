@@ -9,9 +9,10 @@
  *
  * Console: USB CDC at 57600-equivalent usage; type `help`.
  *
- * Memory map note: the settings store lives at flash offsets 0x1FC000 /
- * 0x1FD000 (see cfg/cfg.h); a2pico keeps its own Wi-Fi credentials at
- * PICO_FLASH_SIZE_BYTES - 2*FLASH_SECTOR_SIZE, which never collides.
+ * Memory map note: printer and network settings live at flash offsets
+ * 0x1FC000 / 0x1FD000 (see cfg/cfg.h). The SSID and passphrase are not in
+ * that journal. They are a2pico's shared record at a2pico_flashsize()
+ * (0x1FE000 on the 2 MB a2pico2 map). The journal sectors sit below it.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -31,12 +32,14 @@
 /* Generated at build time by scripts/bump_build.cmake (CMake target
  * iw_build_stamp): IW_BUILD_NUM / IW_BUILD_DATE / IW_BUILD_GIT. */
 #include "iw_build.h"
+#include "iw_report_token.h"
 
 extern "C" {
 #include "a2pico.h"
 #include "apple/board.h"
 #include "cfg/cfg.h"
 #include "pico/console.h"
+#include "report/report.h"
 #include "pico/flash_store.h"
 #include "pico/cyw43_arch.h"
 #include "cyw43.h"
@@ -49,6 +52,9 @@ extern "C" {
 #include "lwip/netif.h"
 #include "lwip/apps/mdns.h"
 #include "net/mdns_browse.h"
+#include "apple2/panel/page.h"
+#include "apple2/trigger.h"
+#include "pico/panel.h"
 
 /* Browse results. The search callback runs inside lwIP and only writes
  * this table; it does not connect or allocate. */
@@ -67,6 +73,11 @@ extern "C" void iw_mdns_on_answer(struct mdns_answer *ans, const char *varpart,
                    (const uint8_t *)varpart, varlen, g_discTls);
 }
 
+static_assert(PICO_FLASH_SIZE_BYTES == 2u * 1024u * 1024u,
+              "build as a2pico2 so the Wi-Fi sector is the shared 2 MB one");
+static_assert(IW_CFG_SEC_B + IW_CFG_SEC_SIZE <= 0x1FE000u,
+              "settings journal overlaps a2pico's Wi-Fi sector");
+
 #include "iwcore/bandpaper.hpp"
 #include "iwcore/imagewriter.hpp"
 #include "iwcore/tracelog.hpp"
@@ -74,6 +85,10 @@ extern "C" void iw_mdns_on_answer(struct mdns_answer *ans, const char *varpart,
 #include "net/jobstream.h"
 #include "net/lwip_transport.h"
 #include "net/transport.h"
+
+/* Defined at global scope: the console hook's function-pointer type has C
+ * linkage, and a C-linkage function cannot live in the anonymous namespace. */
+extern "C" bool journal_persist(const iw_flash_if *f, const iw_cfg *live);
 
 namespace {
 
@@ -587,22 +602,96 @@ void net_restart(void) {
     }
 }
 
+static void copy_field(char *dst, size_t cap, const char *src) {
+    size_t i = 0;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    while (i + 1 < cap && src[i]) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+/* a2pico's record is ssid[33] and passwd[64]. Empty SSID deletes it. */
+static void sync_wifi_credentials(const iw_cfg *live) {
+    char ssid[33];
+    char psk[64];
+    if (!live->ssid[0]) {
+        a2pico_delete_wifi_credentials();
+        return;
+    }
+    copy_field(ssid, sizeof ssid, live->ssid);
+    copy_field(psk, sizeof psk, live->psk);
+    if (!a2pico_save_wifi_credentials(ssid, psk))
+        printf("net: shared wifi save failed\r\n");
+}
+
+/* Shared sector wins. A journal copy is migrated once, then blanked, so a
+ * later delete by another firmware is not undone on the next boot. */
+static void adopt_wifi_credentials(void) {
+    char had_ssid[sizeof g_cfg.ssid];
+    char had_psk[sizeof g_cfg.psk];
+    const char *ssid = NULL;
+    const char *pass = NULL;
+    memcpy(had_ssid, g_cfg.ssid, sizeof had_ssid);
+    memcpy(had_psk, g_cfg.psk, sizeof had_psk);
+    if (a2pico_load_wifi_credentials(&ssid, &pass)) {
+        copy_field(g_cfg.ssid, sizeof g_cfg.ssid, ssid);
+        copy_field(g_cfg.psk, sizeof g_cfg.psk, pass);
+        printf("net: wifi credentials from shared sector\r\n");
+        if (had_ssid[0] || had_psk[0])
+            journal_persist(iw_flash_store(), &g_cfg);
+        return;
+    }
+    if (!g_cfg.ssid[0])
+        return;
+    sync_wifi_credentials(&g_cfg);
+    if (journal_persist(iw_flash_store(), &g_cfg))
+        printf("net: stored wifi credentials in shared sector\r\n");
+    else
+        printf("net: could not clear wifi fields from the journal\r\n");
+}
+
+static iw_cfg g_netShadow;
+static bool g_netShadowInit;
+static iw_cfg g_credShadow;
+static bool g_credShadowInit;
+
+/* Call after adopt_wifi_credentials(), before any console command, so the
+ * first real change is compared with the config the radio booted with. */
+static void shadow_boot_cfg(void) {
+    g_netShadow = g_cfg;
+    g_netShadowInit = true;
+    g_credShadow = g_cfg;
+    g_credShadowInit = true;
+}
+
 void console_after_change(void *, bool full) {
     /* The console mutates g_cfg in place; diff the networking fields so
      * radio-only changes do not force a band-paper rebuild, and vice
      * versa. */
-    static iw_cfg shadow;
-    static bool shadowInit = false;
-    bool first = !shadowInit;
-    bool netChanged = !shadowInit ||
-                      memcmp(shadow.ssid, g_cfg.ssid, sizeof g_cfg.ssid) ||
-                      memcmp(shadow.psk, g_cfg.psk, sizeof g_cfg.psk) ||
-                      memcmp(shadow.country, g_cfg.country,
+    bool credChanged = !g_credShadowInit ||
+                       memcmp(g_credShadow.ssid, g_cfg.ssid, sizeof g_cfg.ssid) ||
+                       memcmp(g_credShadow.psk, g_cfg.psk, sizeof g_cfg.psk);
+    if (credChanged) {
+        sync_wifi_credentials(&g_cfg);
+        memcpy(g_credShadow.ssid, g_cfg.ssid, sizeof g_cfg.ssid);
+        memcpy(g_credShadow.psk, g_cfg.psk, sizeof g_cfg.psk);
+        g_credShadowInit = true;
+    }
+    bool first = !g_netShadowInit;
+    bool netChanged = first ||
+                      memcmp(g_netShadow.ssid, g_cfg.ssid, sizeof g_cfg.ssid) ||
+                      memcmp(g_netShadow.psk, g_cfg.psk, sizeof g_cfg.psk) ||
+                      memcmp(g_netShadow.country, g_cfg.country,
                              sizeof g_cfg.country) ||
-                      shadow.ip != g_cfg.ip || shadow.gw != g_cfg.gw ||
-                      shadow.netmask != g_cfg.netmask;
-    shadow = g_cfg;
-    shadowInit = true;
+                      g_netShadow.ip != g_cfg.ip || g_netShadow.gw != g_cfg.gw ||
+                      g_netShadow.netmask != g_cfg.netmask;
+    g_netShadow = g_cfg;
+    g_netShadowInit = true;
     if (netChanged && !first)
         net_restart();
     reinit_dev(full);
@@ -669,103 +758,125 @@ void status_extra(void *, char *out, size_t cap) {
 
 iw_console g_console;
 
-/* ---------------- Apple II in-band control trigger ------------------------
- * From the Apple II:
- *     PRINT CHR$(27);"~S"
- * The resulting ESC '~' 'S' is consumed here and never reaches the print
- * engine: instead, a status page goes through the normal pipeline (own IPP
- * job, own sheet).  That is the closest thing to "opening the control panel"
- * from the Apple II -- the printer slot is write-only, so a full interactive
- * console would need full-duplex terminal-mode card emulation (see
- * docs/apple2-guide.md).
- * Bytes borrowed for a partial match are re-emitted verbatim if the
- * sequence does not complete; ordinary escape sequences (ESC @, ESC P, ...)
- * pass through byte-for-byte. */
+/* ---------------- Apple II in-band triggers --------------------------------
+ * From the Apple II, after PR#n:
+ *     PRINT CHR$(27);"~S"   status sheet, through the print pipeline
+ *     PRINT CHR$(27);"~P"   control panel, from the card's own ROM
+ * Both sequences are consumed and never reach the print engine.  ~P arms
+ * the $C800 bootstrap; the slot page stays the stock SSC image.  Bytes
+ * borrowed for a partial match are re-emitted if the sequence does not
+ * complete.  Ordinary escapes (ESC @, ESC P, ...) pass through. */
 int g_escSt = 0;  // 0 idle, 1 saw ESC, 2 saw ESC '~'
 bool g_statusPageReq = false;
+bool g_diagPrintReq = false;
+bool g_panelClose = false;
 
 /* One byte of the Apple II stream into the ImageWriter decoder.  Returns
  * true if any byte reached the engine (a held partial match does not count
  * yet), which keeps g_rxActive honest for a stream that is pure trigger. */
 bool pump_apple_byte(uint8_t b) {
+    uint8_t out[3];
+    int n = 0;
+    /* Applesoft sets bit 7. The matcher compares the low 7 bits and only
+     * starts a match between commands, so graphics bytes stay intact. */
+    int kind = iw_apple_trig_byte(&g_escSt, b, g_printer->atGround() ? 1 : 0,
+                                  out, &n);
+    if (kind == IW_TRIG_STATUS) {
+        g_statusPageReq = true;
+        return false;
+    }
+    if (kind == IW_TRIG_PANEL) {
+        panel_arm();
+        g_panelClose = true;
+        return false;
+    }
     bool wrote = false;
-    if (g_escSt == 1) {
-        if (b == '~') {
-            g_escSt = 2;
-            return false;  // keep ESC and '~' pending
-        }
-        g_escSt = 0;
-        static const uint8_t esc = 0x1b;
-        g_printer->write(&esc, 1);  // false alarm: it was real ink
-        wrote = true;
-    } else if (g_escSt == 2) {
-        g_escSt = 0;
-        if (b == 'S') {
-            g_statusPageReq = true;  // complete: swallow all three bytes
-            return false;
-        }
-        static const uint8_t esc_tilde[2] = {0x1b, '~'};
-        g_printer->write(esc_tilde, 2);
+    for (int i = 0; i < n; i++) {
+        g_printer->write(&out[i], 1);
         wrote = true;
     }
-    if (b == 0x1b && g_printer->atGround()) {
-        /* Might be ESC @ ... or the start of a trigger.  Only between
-         * commands: inside ESC G/g/V/ESC & custom-glyph data a 0x1B byte
-         * followed by '~' 'S' is bitmap, not a command, and must reach the
-         * decoder untouched. */
-        g_escSt = 1;
-        return wrote;
-    }
-    g_printer->write(&b, 1);
-    return true;
+    return wrote;
 }
 
-/* Print the `status` report as its own sheet.  A user page in progress is
- * closed first (it prints as its own job); the next byte starts a fresh
- * page.  Line ends use plain CR when the emulated autoLF DIP is on -- the
- * engine feeds the line itself -- and CR+LF otherwise. */
-void print_status_page() {
-    static char txt[2000];
-    iw_console_status_text(&g_console, txt, sizeof txt);
-    static const char cr[1] = {'\r'};
+static void service_print_stream(void);
+
+/* Queue one text sheet the way `sample` does: ESC @, CR+LF lines, a form
+ * feed, then finish. The main loop ships that closed page. sample is four
+ * lines and fits in the band ring. A diagnostic sheet does not, so when
+ * the ring fills we run that same streamer until it has taken some rows,
+ * then keep painting. The form feed always happens before we return;
+ * without it the printer never ejects. */
+void print_text_sheet(const char *txt) {
     static const char crlf[2] = {'\r', '\n'};
-    const char *eol;
-    size_t eoln;
-    if (g_cfg.auto_lf) {
-        eol = cr;
-        eoln = 1;
-    } else {
-        eol = crlf;
-        eoln = 2;
-    }
+    static const uint8_t esc_at[2] = {0x1b, '@'};
+    static const uint8_t ff = 0x0c;
+    const char *p = txt ? txt : "";
+    absolute_time_t deadline = make_timeout_time_ms(30000);
+
     if (g_rxActive) {
         g_rxActive = false;
         g_printer->finish();
         g_band.finish();
         g_printer->newPage();
     }
-    char *p = txt;
-    while (*p) {
-        char *q = strchr(p, '\n');
-        size_t len = q ? (size_t)(q - p) : strlen(p);
-        size_t off = 0;
-        while (off < len) {  // 132-column page: wrap, never clip
-            size_t take = len - off > 128 ? 128 : len - off;
-            g_printer->write((const uint8_t *)p + off, take);
-            off += take;
-            if (off < len)
-                g_printer->write((const uint8_t *)eol, eoln);
-        }
-        g_printer->write((const uint8_t *)eol, eoln);
-        if (!q)
-            break;
-        p = q + 1;
+    /* sample refuses while a job is in flight. Wait it out instead, so
+     * this sheet is not painted on top of one the printer has not taken. */
+    while ((g_band.streamActive() || g_band.pagesQueued() > 0 ||
+            g_jobs.ringPending()) &&
+           !time_reached(deadline)) {
+        watchdog_update();
+        service_print_stream();
+        sleep_ms(2);
     }
-    static const uint8_t ff = 0x0c;  // form feed: status goes now
+    /* Room is checked before every byte, as the Apple II pump does. The
+     * ImageWriter wraps at column 80 by itself, so a single character can
+     * feed a line and ink a new row; checking once per source line let a
+     * long line overrun the ring and drop whole pixel rows. */
+    auto put = [&](const uint8_t *b, size_t n) {
+        for (size_t i = 0; i < n; i++) {
+            if (g_band.backpressured(g_burstRows)) {
+                /* Before the job claims the page, the connect and the
+                 * printer-idle wait are still ahead of us. After, the
+                 * streamer only needs a moment to free rows. */
+                absolute_time_t until = make_timeout_time_ms(
+                    g_band.streamActive() ? 60000 : 50000);
+                while (g_band.backpressured(g_burstRows) &&
+                       !time_reached(until)) {
+                    watchdog_update();
+                    service_print_stream();
+                    sleep_ms(2);
+                }
+            }
+            g_printer->write(b + i, 1);
+        }
+        watchdog_update();
+    };
+    put(esc_at, sizeof esc_at);
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        const char *end = nl ? nl : p + strlen(p);
+        size_t len = (size_t)(end - p);
+        size_t off = 0;
+        if (len && p[len - 1] == '\r')
+            len--;
+        do {
+            size_t take = len - off > 128 ? 128 : len - off;
+            if (take)
+                put(reinterpret_cast<const uint8_t *>(p) + off, take);
+            put(reinterpret_cast<const uint8_t *>(crlf), 2);
+            off += take;
+        } while (off < len);
+        p = nl ? nl + 1 : end;
+    }
     g_printer->write(&ff, 1);
     g_printer->finish();
     g_band.finish();
-    g_printer->newPage();
+}
+
+void print_status_page() {
+    static char txt[2000];
+    iw_console_status_text(&g_console, txt, sizeof txt);
+    print_text_sheet(txt);
 }
 
 /* Step 1 of the main loop, also run from blocking network waits (see
@@ -776,6 +887,27 @@ void print_status_page() {
  * a CR inks a line below the line feeds that preceded it.  Checked before
  * every byte. */
 void pump_apple_fifo(int64_t now) {
+    if (panel_active()) {
+        /* The Apple II is running the panel, not a print job.  Don't let
+         * a full band ring stall the bootstrap, and don't rasterize the
+         * bytes.  While a console command is in progress the Apple is
+         * waiting on the reply, so extra keystrokes stay in the FIFO. */
+        if (!panel_busy()) {
+            int got = 0;
+            while (got < 64 && multicore_fifo_rvalid()) {
+                panel_rx((uint8_t)multicore_fifo_pop_blocking());
+                got++;
+            }
+        }
+        while (multicore_fifo_wready()) {
+            uint8_t b;
+            if (!panel_take_tx(&b))
+                break;
+            multicore_fifo_push_blocking(b);
+        }
+        g_lastPumpUs = now;
+        return;
+    }
     /* Bytes already waiting when we get here, and a long gap since the
      * last visit: the loop was blocked (connect, TLS, page encode) while
      * the Apple II waited with TDRE low.  Reported by `status`. */
@@ -861,10 +993,10 @@ void trace_event(void *, char tag, int a, int b) {
 void console_trace(void *, const char *arg) {
     if (!strcmp(arg, "on")) {
         g_trace.arm(true);
-        console_puts(nullptr, "trace: recording; print from the Apple II, then `trace dump`");
+        g_console.puts_msg(g_console.print_ctx, "trace: recording; print from the Apple II, then `trace dump`");
     } else if (!strcmp(arg, "off")) {
         g_trace.arm(false);
-        console_puts(nullptr, "trace: stopped (kept for dump)");
+        g_console.puts_msg(g_console.print_ctx, "trace: stopped (kept for dump)");
     } else if (!strcmp(arg, "ssc")) {
         board_stats_t bs;
         board_stats(&bs);
@@ -877,11 +1009,11 @@ void console_trace(void *, const char *arg) {
         for (int i = 0; i < 16; i++)
             if (bs.reg_wr[i])
                 n += snprintf(l + n, sizeof l - n, " %X=%lu", i, (unsigned long)bs.reg_wr[i]);
-        console_puts(nullptr, l);
+        g_console.puts_msg(g_console.print_ctx, l);
         snprintf(l, sizeof l, "data bytes: %lu total, %lu with bit7 set, %lu are Ctrl-G (07/87)",
                  (unsigned long)bs.data_writes, (unsigned long)bs.high_bytes,
                  (unsigned long)bs.bell_bytes);
-        console_puts(nullptr, l);
+        g_console.puts_msg(g_console.print_ctx, l);
         /* ROM coverage: contiguous runs of fetched 8-byte blocks. */
         auto runs = [&](const char *name, const uint8_t *seen, int nblk, unsigned base) {
             char r[200];
@@ -895,7 +1027,7 @@ void console_trace(void *, const char *arg) {
                               base + j * 8 + 7);
                 i = j + 1;
             }
-            console_puts(nullptr, r);
+            g_console.puts_msg(g_console.print_ctx, r);
         };
         runs("Cn00 page", bs.sel_seen, 32, 0xC100);
         runs("C800 space", bs.strb_seen, 256, 0xC800);
@@ -905,11 +1037,11 @@ void console_trace(void *, const char *arg) {
                  "trace: %d events%s  (CR(af)=auto-LF armed, LF(pend)=LF closes a CR, "
                  "feed=dots>y)",
                  g_trace.count(), g_trace.overflowed() ? " (buffer full, tail lost)" : "");
-        console_puts(nullptr, hdr);
-        g_trace.dump([](const char *line) { console_puts(nullptr, line); });
+        g_console.puts_msg(g_console.print_ctx, hdr);
+        g_trace.dump([](const char *line) { g_console.puts_msg(g_console.print_ctx, line); });
         console_trace(nullptr, "ssc");
     } else {
-        console_puts(nullptr, "usage: trace on | off | dump | ssc");
+        g_console.puts_msg(g_console.print_ctx, "usage: trace on | off | dump | ssc");
     }
 }
 
@@ -953,6 +1085,9 @@ void check_a2_reset() {
         g_rxActive = false;
         g_escSt = 0;        // a half-received ESC ~ S dies with the old session
         g_statusPageReq = false;
+        g_diagPrintReq = false;
+        g_panelClose = false;
+        panel_reset();
         uint8_t b;
         while (g_printer->takeReply(&b, 1))
             ;
@@ -967,33 +1102,60 @@ void check_a2_reset() {
 
 /* Minimal IPP Get-Printer-Attributes body (RFC 8011 4.2, op 0x000B).
  * `test` only checks the HTTP status. `ipp find` also reads the reply
- * body, so the request asks for the attributes that walk cares about.
- * Further requested-attributes values use an empty name (1setOf). */
+ * body, so the request asks for the identity, firmware, media, and
+ * protocol attributes the diagnostic record keeps. Further
+ * requested-attributes values use an empty name (1setOf). */
 size_t build_get_attrs(uint8_t *b, size_t cap, const char *uri) {
-    struct Attr {
-        uint8_t tag;
-        const char *name;
-        const char *val; /* NULL => value is uri */
-        size_t vlen;
-    };
     /* value-tag byte doubles as the syntax tag: 0x47 charset,
      * 0x48 natural-language, 0x45 uri, 0x44 keyword (RFC 8010 4.2.14). */
-    static const Attr attrs[] = {
-        {0x47, "attributes-charset", "utf-8", 5},
-        {0x48, "attributes-natural-language", "en", 2},
-        {0x45, "printer-uri", nullptr, 0},
-        {0x44, "requested-attributes", "printer-uri-supported", 21},
-        {0x44, "", "printer-make-and-model", 22},
-        {0x44, "", "document-format-supported", 26},
-        {0x44, "", "pwg-raster-document-type-supported", 35},
+    static const char *kWant[] = {
+        "printer-uri-supported",
+        "printer-make-and-model",
+        "printer-name",
+        "printer-info",
+        "printer-device-id",
+        "printer-uuid",
+        "printer-dns-sd-name",
+        "printer-firmware-name",
+        "printer-firmware-string-version",
+        "printer-firmware-version",
+        "printer-state",
+        "printer-state-reasons",
+        "printer-is-accepting-jobs",
+        "media-ready",
+        "media-default",
+        "media-supported",
+        "document-format-supported",
+        "document-format-preferred",
+        "pwg-raster-document-type-supported",
+        "pwg-raster-document-resolution-supported",
+        "print-color-mode-supported",
+        "print-color-mode-default",
+        "color-supported",
+        "ipp-versions-supported",
+        "ipp-features-supported",
+        "uri-security-supported",
+        "uri-authentication-supported",
+        "compression-supported",
+        "pdf-versions-supported",
+        "sides-supported",
+        "operations-supported",
+        "charset-supported",
+        "natural-language-configured",
+        "printer-kind",
+        "pages-per-minute",
+        "pages-per-minute-color",
     };
+    const size_t nwant = sizeof kWant / sizeof kWant[0];
     size_t ulen = strlen(uri);
     size_t n = 0;
-    size_t need = 9 + 1 + 1;
-    for (const Attr &a : attrs) {
-        size_t vl = a.val ? a.vlen : ulen;
-        need += 1 + 2 + strlen(a.name) + 2 + vl;
-    }
+    size_t need = 8 + 1 + 1; /* header, group, end */
+    need += 1 + 2 + strlen("attributes-charset") + 2 + 5;
+    need += 1 + 2 + strlen("attributes-natural-language") + 2 + 2;
+    need += 1 + 2 + strlen("printer-uri") + 2 + ulen;
+    for (size_t i = 0; i < nwant; i++)
+        need += 1 + 2 + (i == 0 ? strlen("requested-attributes") : 0) + 2 +
+                strlen(kWant[i]);
     if (ulen > 255 || cap < need) return 0;
     auto put16 = [&b, &n](uint16_t v) {
         b[n++] = (uint8_t)(v >> 8);
@@ -1004,16 +1166,21 @@ size_t build_get_attrs(uint8_t *b, size_t cap, const char *uri) {
         memcpy(b + n, s, len);
         n += len;
     };
+    auto attr = [&](uint8_t tag, const char *name, const char *val, size_t vlen) {
+        b[n++] = tag;
+        putstr(name, strlen(name));
+        putstr(val, vlen);
+    };
     put16(0x0101);                       /* version 1.1 */
     put16(0x000B);                       /* Get-Printer-Attributes */
     put16(0); put16(1);                  /* request id 1 */
     b[n++] = 0x01;                       /* begin-attribute-group */
-    for (const Attr &a : attrs) {
-        b[n++] = a.tag;
-        putstr(a.name, strlen(a.name));
-        if (a.val) putstr(a.val, a.vlen);
-        else putstr(uri, ulen);
-    }
+    attr(0x47, "attributes-charset", "utf-8", 5);
+    attr(0x48, "attributes-natural-language", "en", 2);
+    attr(0x45, "printer-uri", uri, ulen);
+    for (size_t i = 0; i < nwant; i++)
+        attr(0x44, i == 0 ? "requested-attributes" : "", kWant[i],
+             strlen(kWant[i]));
     b[n++] = 0x03;                       /* end-of-attributes */
     return n;
 }
@@ -1209,9 +1376,11 @@ void ipp_probe(iw_transport *t, bool tls, const char *host, uint16_t port,
         o->ms = (int)((time_us_64() - t0) / 1000);
         return;
     }
-    uint8_t body[512];
+    /* Static: the attribute list no longer fits beside the 2 KB stack. */
+    static uint8_t body[1600];
     size_t blen = build_get_attrs(body, sizeof body, uri);
-    char head[320];
+    /* Static: ipp find/discover already sit deep on the 2 KB stack. */
+    static char head[320];
     int hn = snprintf(head, sizeof head,
                       "POST %s HTTP/1.1\r\nHost: %s:%u\r\n"
                       "User-Agent: iw-pico\r\n"
@@ -1344,13 +1513,15 @@ void mdns_browse(const char *service, int tls) {
 
 struct FindHit {
     char uri[128];
-    char model[64];
-    char formats[96];
-    char pwg[64];
+    char model[80];
+    char formats[160];
+    char pwg[80];
     int ok;
 };
 
 static FindHit g_hit;
+static iw_ipp_attrs g_lastAttrs;
+static int g_haveAttrs;
 
 /* Probe port 631 the way `ipp find` does. preferTls keeps an ipps queue
  * when the printer advertised one. g_hit holds the attributes. */
@@ -1369,8 +1540,8 @@ bool ipp_find_at(const char *ip, int preferTls, char *err, size_t errCap) {
         return false;
     }
     for (const char *path : kPaths) {
-        char probeUri[192];
-        char chosen[128];
+        static char probeUri[192];
+        static char chosen[128];
         snprintf(probeUri, sizeof probeUri, "ipp://%s:631%s", ip, path);
         ProbeOut o{};
         o.body = capBody;
@@ -1405,6 +1576,8 @@ bool ipp_find_at(const char *ip, int preferTls, char *err, size_t errCap) {
         snprintf(g_hit.formats, sizeof g_hit.formats, "%s", attrs.formats);
         snprintf(g_hit.pwg, sizeof g_hit.pwg, "%s", attrs.pwg);
         g_hit.ok = 1;
+        g_lastAttrs = attrs;
+        g_haveAttrs = 1;
         break;
     }
     if (!g_hit.ok && err && err[0] == '\0')
@@ -1454,11 +1627,39 @@ static int append_msg(char *out, size_t cap, int n, const char *fmt, ...) {
     return n + w;
 }
 
+/* Read the saved printer so the diagnostic record is filled in. The
+ * queue URI is left alone; the caller decides whether to save. Returns
+ * 1 when attributes were captured, 0 when the probe failed, -1 when no
+ * printer is saved. */
+static int probe_configured(char *out, size_t outCap) {
+    static char host[64];
+    static char path[96];
+    static char err[160];
+    uint16_t port = 631;
+    if (!g_cfg.ipp_uri[0])
+        return -1;
+    if (iw_uri_split(g_cfg.ipp_uri, host, sizeof host, &port, path,
+                     sizeof path) != IW_OK) {
+        snprintf(out, outCap, "discover: saved printer address is not usable");
+        return 0;
+    }
+    if (!ipp_find_at(host, iw_uri_is_tls(g_cfg.ipp_uri), err, sizeof err)) {
+        snprintf(out, outCap, "discover: %s",
+                 err[0] ? err : "could not read the printer");
+        return 0;
+    }
+    snprintf(out, outCap, "discover: %s\n%s",
+             g_hit.model[0] ? g_hit.model : "(unknown model)", g_hit.uri);
+    return 1;
+}
+
 /* Browse, collapse same-address queues onto the encrypted one, then
  * either list or choose. which empty and no saved URI: one printer is
  * probed with ipp find and returned; several are probed for PWG type
  * and the one that matches color/mono is returned. which "n" probes
- * that printer. Returns true only when uri should be saved. */
+ * that printer. A saved queue is probed too, so diagnostics has the
+ * printer's identity, but it is not replaced. Returns true only when
+ * uri should be saved. */
 bool console_discover(void *, const char *which, char *uri, size_t uriCap,
                       char *out, size_t outCap) {
     static char line[160];
@@ -1518,18 +1719,27 @@ bool console_discover(void *, const char *which, char *uri, size_t uriCap,
         return true;
     }
 
-    if (listed == 0) {
+    if (listed == 0 && !g_cfg.ipp_uri[0]) {
         snprintf(out, outCap,
                  "discover: no printers. guest networks often block "
                  "multicast; try ipp find <ip>");
         return false;
     }
 
-    /* A queue is already saved: show the collapsed list and leave it. */
+    /* A queue is already saved. Read it (mDNS is not required) and leave
+     * the saved URI in place. The network list is only a hint. */
     if (g_cfg.ipp_uri[0]) {
         int shown = 0;
-        nmsg = snprintf(out, outCap, "discover: %d (printer already set)",
-                        listed);
+        int probed = probe_configured(out, outCap);
+        nmsg = out[0] ? (int)strlen(out) : 0;
+        if (probed < 0)
+            nmsg = 0;
+        if (listed == 0)
+            return false;
+        if (nmsg > 0)
+            nmsg = append_msg(out, outCap, nmsg, "\n%d on the network", listed);
+        else
+            nmsg = snprintf(out, outCap, "discover: %d on the network", listed);
         for (int i = 0; i < listed; i++) {
             int slot = disc_index(i);
             char title[40];
@@ -1658,7 +1868,7 @@ static bool commit_printer(const char *uri) {
         return false;
     }
     snprintf(g_cfg.ipp_uri, sizeof g_cfg.ipp_uri, "%s", uri);
-    if (!iw_cfg_save(iw_flash_store(), &g_cfg)) {
+    if (!journal_persist(iw_flash_store(), &g_cfg)) {
         g_cfg = before;
         printf("discover: save failed\r\n");
         return false;
@@ -1698,10 +1908,10 @@ void discover_autostart(void) {
     report[0] = '\0';
     if (console_discover(nullptr, "", uri, sizeof uri, report, sizeof report)) {
         if (report[0])
-            console_puts(nullptr, report);
+            g_console.puts_msg(g_console.print_ctx, report);
         commit_printer(uri);
     } else if (report[0]) {
-        console_puts(nullptr, report);
+        g_console.puts_msg(g_console.print_ctx, report);
     }
 }
 
@@ -1804,7 +2014,520 @@ bool console_sample(void *, char *out, size_t cap) {
     return true;
 }
 
+/* Ship whatever the band has queued. A sheet still being painted is
+ * streamed too, once it has ink, so the ring can accept the next line.
+ * The main loop calls this once per pass, which keeps each slice shorter
+ * than the watchdog. */
+static void service_print_stream(void) {
+    if ((g_band.streamActive() || g_band.streamable()) &&
+        iw_lwip_net_ready()) {
+        if (!g_band.streamActive())
+            tls_autodetect(false);
+        g_jobs.page(&g_band, g_geom, nullptr, time_us_64());
+    } else if (!g_tlsProbed && !g_rxActive && iw_lwip_net_ready()) {
+        tls_autodetect(true);
+    }
+}
+
 }  // namespace
+
+/* Journal writes keep printer and network settings, never the passphrase.
+ * RAM g_cfg is left intact so the radio still has the SSID. */
+extern "C" bool journal_persist(const iw_flash_if *f, const iw_cfg *live) {
+    iw_cfg disk = *live;
+    disk.ssid[0] = '\0';
+    disk.psk[0] = '\0';
+    return iw_cfg_save(f, &disk);
+}
+
+/* What the Apple II panel asked for. `out` is CR-terminated lines and,
+ * except for the bye byte handled in panel.cpp, ends with ".\r".
+ * The password is never copied here. */
+struct PanelCap {
+    char *p;
+    size_t n;
+    size_t cap;
+};
+
+static void cap_add(PanelCap *c, char ch) {
+    if (c->n + 4 >= c->cap)
+        return;
+    c->p[c->n++] = ch;
+    c->p[c->n] = '\0';
+}
+
+static void cap_puts(void *ctx, const char *msg) {
+    PanelCap *c = static_cast<PanelCap *>(ctx);
+    int col = 0;
+    console_puts(nullptr, msg);
+    if (!msg)
+        return;
+    for (const char *s = msg; *s; s++) {
+        if (*s == '\r')
+            continue;
+        if (*s == '\n' || col >= 40) {
+            cap_add(c, '\r');
+            col = 0;
+            if (*s == '\n')
+                continue;
+        }
+        cap_add(c, *s);
+        col++;
+    }
+    cap_add(c, '\r');
+}
+
+static void add_cr(char *out, size_t cap, size_t *n, const char *fmt, ...) {
+    char line[48];
+    va_list ap;
+    size_t len;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    line[40] = '\0';
+    len = strlen(line);
+    if (*n + len + 2 >= cap)
+        return;
+    memcpy(out + *n, line, len);
+    *n += len;
+    out[(*n)++] = '\r';
+    out[*n] = '\0';
+}
+
+static void fmt_host(uint32_t ip, char *out, size_t cap) {
+    snprintf(out, cap, "%u.%u.%u.%u",
+             (unsigned)((ip >> 24) & 255u), (unsigned)((ip >> 16) & 255u),
+             (unsigned)((ip >> 8) & 255u), (unsigned)(ip & 255u));
+}
+
+static void diag_add(char *dst, size_t cap, size_t *n, const char *fmt, ...) {
+    va_list ap;
+    int w;
+    if (*n + 1 >= cap)
+        return;
+    va_start(ap, fmt);
+    w = vsnprintf(dst + *n, cap - *n, fmt, ap);
+    va_end(ap);
+    if (w < 0)
+        return;
+    if ((size_t)w >= cap - *n) {
+        *n = cap - 1;
+        dst[*n] = '\0';
+        return;
+    }
+    *n += (size_t)w;
+}
+
+static void panel_screen(char *out, size_t cap) {
+    const char *ns = "off";
+    const char *how = g_cfg.ip ? "static" : "dhcp";
+    char ip[20] = "";
+    char dns[20];
+    const char *uri = g_cfg.ipp_uri;
+    size_t n = 0;
+    out[0] = '\0';
+    if (g_netState == NET_CONNECTING)
+        ns = "joining";
+    else if (g_netState == NET_LINKED)
+        ns = "no ip";
+    else if (g_netState == NET_UP) {
+        ns = "up";
+        if (netif_default) {
+            const ip4_addr_t *a = netif_ip4_addr(netif_default);
+            snprintf(ip, sizeof ip, " %d.%d.%d.%d", (int)ip4_addr1(a),
+                     (int)ip4_addr2(a), (int)ip4_addr3(a), (int)ip4_addr4(a));
+        }
+    }
+    if (g_cfg.dns)
+        fmt_host(g_cfg.dns, dns, sizeof dns);
+    else
+        snprintf(dns, sizeof dns, "auto");
+    add_cr(out, cap, &n, "%-31s b%u", "IW-PICO SETUP", (unsigned)IW_BUILD_NUM);
+    add_cr(out, cap, &n, "----------------------------------------");
+    add_cr(out, cap, &n, "NET  %s%s %s", ns, ip, how);
+    add_cr(out, cap, &n, "SSID %s", g_cfg.ssid[0] ? g_cfg.ssid : "(none)");
+    add_cr(out, cap, &n, "DNS  %s", dns);
+    if (g_haveAttrs && g_lastAttrs.model[0])
+        add_cr(out, cap, &n, "PRN  %s", g_lastAttrs.model);
+    else
+        add_cr(out, cap, &n, "PRN  %s", uri[0] ? "printer" : "(none)");
+    if (uri[0])
+        add_cr(out, cap, &n, "     %s", uri);
+    add_cr(out, cap, &n, "     %u dpi %s %s", (unsigned)g_cfg.dpi,
+           g_cfg.color_mode ? "color" : "mono",
+           g_cfg.page_size ? "a4" : "letter");
+    add_cr(out, cap, &n, "JOB  sent %u fail %u drop %lu",
+           (unsigned)g_jobs.pagesSent(), (unsigned)g_jobs.pagesFailed(),
+           (unsigned long)g_band.droppedPages());
+    add_cr(out, cap, &n, "----------------------------------------");
+    add_cr(out, cap, &n, "1 Network");
+    add_cr(out, cap, &n, "2 Printer");
+    add_cr(out, cap, &n, "3 Diagnostics");
+    add_cr(out, cap, &n, "4 Print sample page");
+    add_cr(out, cap, &n, "0 Exit");
+    add_cr(out, cap, &n, "----------------------------------------");
+    add_cr(out, cap, &n, "choice?");
+    if (n + 3 < cap)
+        memcpy(out + n, ".\r", 3);
+}
+
+static void fill_diag_text(char *raw, size_t cap) {
+    char dns[20];
+    const char *ns = "off";
+    char ip[24] = "";
+    size_t n = 0;
+    uint64_t up = time_us_64() / 1000000ull;
+    board_stats_t bs;
+    if (!raw || cap == 0)
+        return;
+    board_stats(&bs);
+    raw[0] = '\0';
+    if (g_netState == NET_CONNECTING)
+        ns = "joining";
+    else if (g_netState == NET_LINKED)
+        ns = "no ip";
+    else if (g_netState == NET_UP) {
+        ns = "up";
+        if (netif_default) {
+            const ip4_addr_t *a = netif_ip4_addr(netif_default);
+            snprintf(ip, sizeof ip, " %d.%d.%d.%d", (int)ip4_addr1(a),
+                     (int)ip4_addr2(a), (int)ip4_addr3(a), (int)ip4_addr4(a));
+        }
+    }
+    if (g_cfg.dns)
+        fmt_host(g_cfg.dns, dns, sizeof dns);
+    else
+        snprintf(dns, sizeof dns, "auto");
+    diag_add(raw, cap, &n, "build %u %s %s\n", (unsigned)IW_BUILD_NUM,
+             IW_BUILD_DATE, IW_BUILD_GIT);
+    diag_add(raw, cap, &n, "up %llus\n", (unsigned long long)up);
+    diag_add(raw, cap, &n, "net %s%s\n", ns, ip);
+    diag_add(raw, cap, &n, "dns %s\n", dns);
+    diag_add(raw, cap, &n, "ssid %s\n", g_cfg.ssid[0] ? g_cfg.ssid : "(none)");
+    diag_add(raw, cap, &n, "country %s\n", g_cfg.country[0] ? g_cfg.country : "(none)");
+    diag_add(raw, cap, &n, "ipp %s\n", g_cfg.ipp_uri[0] ? g_cfg.ipp_uri : "(none)");
+    diag_add(raw, cap, &n, "page %s\n", g_cfg.page_size ? "a4" : "letter");
+    diag_add(raw, cap, &n, "dpi %u\n", (unsigned)g_cfg.dpi);
+    diag_add(raw, cap, &n, "color %s\n", g_cfg.color_mode ? "color" : "mono");
+    diag_add(raw, cap, &n, "autolf %s\n", g_cfg.auto_lf ? "on" : "off");
+    diag_add(raw, cap, &n, "idle %u\n", (unsigned)g_cfg.idle_flush_s);
+    diag_add(raw, cap, &n, "sent %u failed %u\n",
+             (unsigned)g_jobs.pagesSent(), (unsigned)g_jobs.pagesFailed());
+    diag_add(raw, cap, &n, "http %u ipp 0x%04x\n",
+             (unsigned)g_jobs.lastStatus(), (unsigned)g_jobs.lastIppStatus());
+    diag_add(raw, cap, &n, "drop pages %lu ink %lu\n",
+             (unsigned long)g_band.droppedPages(),
+             (unsigned long)g_band.droppedInkRows());
+    diag_add(raw, cap, &n, "ssc wr %lu rd %lu ov %lu rst %lu\n",
+             (unsigned long)bs.data_writes, (unsigned long)bs.data_reads,
+             (unsigned long)bs.overruns, (unsigned long)bs.resets);
+    diag_add(raw, cap, &n, "ssc cmd %02x ctl %02x\n",
+             (unsigned)bs.cmd, (unsigned)bs.ctl);
+    diag_add(raw, cap, &n, "heap free %lu min %lu\n",
+             (unsigned long)heap_free_now(), (unsigned long)g_minHeapFree);
+    if (!g_haveAttrs) {
+        diag_add(raw, cap, &n, "no printer attributes captured\n");
+    } else {
+        size_t room = cap - n;
+        size_t dn = iw_ipp_format_discovery(&g_lastAttrs, raw + n, room);
+        n += dn;
+        if (dn == 0)
+            diag_add(raw, cap, &n, "printer discovery empty\n");
+        else if (n + 1 < cap) {
+            raw[n++] = '\n';
+            raw[n] = '\0';
+        }
+    }
+    if (g_trace.count() > 0) {
+        diag_add(raw, cap, &n, "trace %d events%s\n", g_trace.count(),
+                 g_trace.overflowed() ? " (tail lost)" : "");
+        g_trace.dump([&](const char *line) {
+            if (n + 64 >= cap) {
+                if (!strstr(raw, "(trace truncated)"))
+                    diag_add(raw, cap, &n, "(trace truncated)\n");
+                return;
+            }
+            diag_add(raw, cap, &n, "%s\n", line);
+        });
+    }
+}
+
+/* 4 KB holds the longest real discovery record plus the counters. The
+ * old 8 KB copies (three of them) took most of the malloc heap. */
+static void print_diag_page(void) {
+    static char raw[4096];
+    fill_diag_text(raw, sizeof raw);
+    print_text_sheet(raw);
+}
+
+static void panel_diag(int page, char *out, size_t cap) {
+    static char raw[4096];
+    static char wrapped[5120];
+    char lines[IW_PANEL_ROWS][IW_PANEL_COLS + 1];
+    size_t n = 0;
+    int row;
+    fill_diag_text(raw, sizeof raw);
+    iw_panel_wrap(raw, wrapped, sizeof wrapped);
+    iw_panel_format(wrapped, page, lines);
+    n = 0;
+    out[0] = '\0';
+    for (row = 0; row < IW_PANEL_ROWS; row++) {
+        size_t len = strlen(lines[row]);
+        if (n + len + 2 >= cap)
+            break;
+        memcpy(out + n, lines[row], len);
+        n += len;
+        out[n++] = '\r';
+        out[n] = '\0';
+    }
+    if (n + 3 < cap)
+        memcpy(out + n, ".\r", 3);
+}
+
+extern "C" {
+extern const uint8_t panel_rom[];
+extern const uint8_t panel_rom_end[];
+}
+
+extern "C" void panel_answer(const char *line, char *out, size_t cap) {
+    PanelCap capctx;
+    void (*saved)(void *, const char *);
+    void *savedCtx;
+    if (!out || cap < 4)
+        return;
+    out[0] = '\0';
+    if (!line)
+        line = "";
+    if (!strcmp(line, "screen")) {
+        panel_screen(out, cap);
+        return;
+    }
+    if (!strcmp(line, "diag print")) {
+        g_diagPrintReq = true;
+        snprintf(out, cap, "printing\r.\r");
+        return;
+    }
+    if (!strncmp(line, "diag", 4) && (line[4] == '\0' || line[4] == ' ')) {
+        int page = 1;
+        const char *p = line + 4;
+        while (*p == ' ')
+            p++;
+        if (*p >= '0' && *p <= '9') {
+            page = 0;
+            while (*p >= '0' && *p <= '9') {
+                page = page * 10 + (*p - '0');
+                p++;
+                if (page > 99)
+                    break;
+            }
+        }
+        if (page < 1)
+            page = 1;
+        panel_diag(page, out, cap);
+        return;
+    }
+    capctx.p = out;
+    capctx.n = 0;
+    capctx.cap = cap;
+    saved = g_console.puts_msg;
+    savedCtx = g_console.print_ctx;
+    g_console.puts_msg = cap_puts;
+    g_console.print_ctx = &capctx;
+    iw_console_exec(&g_console, line);
+    g_console.puts_msg = saved;
+    g_console.print_ctx = savedCtx;
+    if (capctx.n + 3 < cap)
+        memcpy(out + capctx.n, ".\r", 3);
+    else if (cap >= 3) {
+        out[cap - 3] = '.';
+        out[cap - 2] = '\r';
+        out[cap - 1] = '\0';
+    }
+}
+
+bool console_report_send(void *, char *out, size_t cap) {
+    /* The JSON and trace live in the job scratch buffer. Dedicated
+     * statics for them cost about 24 KB of malloc heap, and the heap is
+     * what a TLS handshake needs; with it gone the printer connect fails
+     * and nothing prints. The scratch is idle unless a page is
+     * streaming, and page() clears it before it uses it. */
+    char *const json = reinterpret_cast<char *>(g_jsScratch);
+    const size_t jsonCap = 16384;
+    char *const trace = json + jsonCap;
+    const size_t traceCap = IW_REPORT_TRACE_MAX + 1;
+    static char head[400];
+    iw_report rep;
+    iw_http_resp resp;
+    char ip[24] = "";
+    char dns[24];
+    const char *ns = "off";
+    size_t jlen;
+    size_t tn;
+    iw_transport *t;
+    int hn;
+    bool wrote;
+    if (!out || !cap)
+        return false;
+    out[0] = '\0';
+    if (!g_cfg.report_email[0]) {
+        snprintf(out, cap, "set an email first");
+        return false;
+    }
+    if (!iw_lwip_net_ready()) {
+        snprintf(out, cap, "not connected");
+        return false;
+    }
+    if (g_band.streamActive()) {
+        snprintf(out, cap, "printer busy, try again");
+        return false;
+    }
+    t = iw_lwip_acquire();
+    if (!t) {
+        snprintf(out, cap, "network busy");
+        return false;
+    }
+    memset(&rep, 0, sizeof rep);
+    if (g_netState == NET_CONNECTING)
+        ns = "joining";
+    else if (g_netState == NET_LINKED)
+        ns = "no ip";
+    else if (g_netState == NET_UP) {
+        ns = "up";
+        if (netif_default) {
+            const ip4_addr_t *a = netif_ip4_addr(netif_default);
+            snprintf(ip, sizeof ip, "%d.%d.%d.%d", (int)ip4_addr1(a),
+                     (int)ip4_addr2(a), (int)ip4_addr3(a), (int)ip4_addr4(a));
+        }
+    }
+    if (g_cfg.dns)
+        fmt_host(g_cfg.dns, dns, sizeof dns);
+    else
+        snprintf(dns, sizeof dns, "auto");
+    trace[0] = '\0';
+    tn = 0;
+    if (g_trace.count() > 0) {
+        g_trace.dump([&](const char *line) {
+            size_t L = strlen(line);
+            if (tn + L + 2 >= traceCap)
+                return;
+            if (tn)
+                trace[tn++] = '\n';
+            memcpy(trace + tn, line, L);
+            tn += L;
+            trace[tn] = '\0';
+        });
+    }
+    {
+        board_stats_t bs;
+        board_stats(&bs);
+        rep.email = g_cfg.report_email;
+        rep.build = (unsigned)IW_BUILD_NUM;
+        rep.git = IW_BUILD_GIT;
+        rep.built = IW_BUILD_DATE;
+        rep.uptime_s = time_us_64() / 1000000ull;
+        rep.net_state = ns;
+        rep.ip = ip;
+        rep.dns = dns;
+        rep.ssid = g_cfg.ssid;
+        rep.country = g_cfg.country;
+        rep.ipp_uri = g_cfg.ipp_uri;
+        rep.page = g_cfg.page_size ? "a4" : "letter";
+        rep.dpi = g_cfg.dpi;
+        rep.color = g_cfg.color_mode ? "color" : "mono";
+        rep.autolf = g_cfg.auto_lf;
+        rep.idle_s = g_cfg.idle_flush_s;
+        rep.jobs_sent = (unsigned)g_jobs.pagesSent();
+        rep.jobs_failed = (unsigned)g_jobs.pagesFailed();
+        rep.http_status = (unsigned)g_jobs.lastStatus();
+        rep.ipp_status = (unsigned)g_jobs.lastIppStatus();
+        rep.drop_pages = (unsigned long)g_band.droppedPages();
+        rep.drop_ink = (unsigned long)g_band.droppedInkRows();
+        rep.ssc_wr = (unsigned long)bs.data_writes;
+        rep.ssc_rd = (unsigned long)bs.data_reads;
+        rep.ssc_ov = (unsigned long)bs.overruns;
+        rep.ssc_rst = (unsigned long)bs.resets;
+        rep.ssc_cmd = bs.cmd;
+        rep.ssc_ctl = bs.ctl;
+        rep.printer = g_haveAttrs ? &g_lastAttrs : nullptr;
+        rep.trace = trace[0] ? trace : nullptr;
+    }
+    jlen = iw_report_json(&rep, json, jsonCap);
+    if (!jlen && rep.trace) {
+        rep.trace = nullptr;
+        jlen = iw_report_json(&rep, json, jsonCap);
+    }
+    if (!jlen) {
+        iw_lwip_release(t);
+        snprintf(out, cap, "report too large");
+        return false;
+    }
+    /* DNS is 2 s and the TLS handshake 12 s, both inside connect.
+     * Whatever is left of this 30 s covers the POST and the reply,
+     * so a dead host cannot hold the card longer than half a minute. */
+    absolute_time_t deadline = make_timeout_time_ms(30000);
+    auto budget = [&]() -> uint32_t {
+        int64_t left = absolute_time_diff_us(get_absolute_time(), deadline);
+        if (left <= 0)
+            return 0;
+        uint32_t ms = (uint32_t)(left / 1000);
+        return ms ? ms : 1;
+    };
+    t->tls = 1;
+    if (t->connect(t, "iwprint.ositis.lv", 443) != IW_OK || budget() == 0) {
+        t->close(t);
+        iw_lwip_release(t);
+        snprintf(out, cap, time_reached(deadline) ? "send timed out" : "send failed");
+        return false;
+    }
+    hn = snprintf(head, sizeof head,
+                  "POST /report HTTP/1.1\r\n"
+                  "Host: iwprint.ositis.lv\r\n"
+                  "Authorization: Bearer %s\r\n"
+                  "User-Agent: iw-pico\r\n"
+                  "Content-Type: application/json\r\n"
+                  "Content-Length: %u\r\n"
+                  "Connection: close\r\n\r\n",
+                  IW_REPORT_TOKEN, (unsigned)jlen);
+    wrote = hn > 0 && (size_t)hn < sizeof head && budget() > 0 &&
+            net_write_all(t, (const uint8_t *)head, (size_t)hn, budget()) &&
+            net_write_all(t, (const uint8_t *)json, jlen, budget());
+    iw_http_resp_init(&resp);
+    while (wrote && !resp.complete && !time_reached(deadline)) {
+        uint8_t buf[128];
+        int n = t->read(t, buf, sizeof buf);
+        if (n > 0) {
+            for (int i = 0; i < n && !resp.complete; i++) {
+                if (iw_http_resp_byte(&resp, buf[i]) != IW_OK) {
+                    wrote = false;
+                    break;
+                }
+            }
+        } else if (n == 0) {
+            break;
+        } else if (n != IW_EAGAIN) {
+            wrote = false;
+            break;
+        } else {
+            sleep_ms(2);
+            watchdog_update();
+            wait_hook();
+        }
+    }
+    bool timedOut = time_reached(deadline) && !resp.complete;
+    t->close(t);
+    iw_lwip_release(t);
+    if (wrote && resp.complete && resp.ok) {
+        snprintf(out, cap, "sent");
+        return true;
+    }
+    if (timedOut)
+        snprintf(out, cap, "send timed out");
+    else if (resp.complete && resp.status)
+        snprintf(out, cap, "send failed %u", (unsigned)resp.status);
+    else
+        snprintf(out, cap, "send failed");
+    return false;
+}
 
 int main() {
     stdio_init_all();
@@ -1819,6 +2542,9 @@ int main() {
     }
 
     iw_cfg_load(iw_flash_store(), &g_cfg);
+    if (IW_CFG_SEC_B + IW_CFG_SEC_SIZE > a2pico_flashsize())
+        panic("settings sectors overlap a2pico wifi credentials");
+    adopt_wifi_credentials();
 
     g_net = iw_lwip_acquire();  // slot 0 for the job stream
 
@@ -1856,6 +2582,10 @@ int main() {
     con.join_ctx = nullptr;
     con.trace = console_trace;
     con.trace_ctx = nullptr;
+    con.report_send = console_report_send;
+    con.report_ctx = nullptr;
+    iw_console_set_persist(journal_persist);
+    shadow_boot_cfg();
 
     a2pico_init(board);
     /* a2pico2.c's radio detect leaves the ADC mux on GPIO29 (WL_CLK).
@@ -1874,6 +2604,9 @@ int main() {
 
     printf("\r\nIW-pico build %u  %s  %s\r\n", (unsigned)IW_BUILD_NUM,
            IW_BUILD_DATE, IW_BUILD_GIT);
+    if ((size_t)(panel_rom_end - panel_rom) != 0x700)
+        printf("!! panel rom is %u bytes\r\n",
+               (unsigned)(panel_rom_end - panel_rom));
     printf("boot reason: %s\r\n", g_bootReason);
     printf("Apple II ImageWriter -> IPP (PWG). Type `help` on the USB console.\r\n");
     printf("band: %dx%dpx @%udpi %s, ring %d slots\r\n", g_band.widthPx(),
@@ -1890,6 +2623,7 @@ int main() {
     for (;;) {
         watchdog_update();
         int64_t now = time_us_64();
+        check_a2_reset();
 
         /* 1. Apple II bytes -> ImageWriter decoder (see pump_apple_fifo). */
         pump_apple_fifo(now);
@@ -1898,14 +2632,34 @@ int main() {
             print_status_page();
             g_lastRxUs = now;  // full idle window from the trigger, not the last byte
         }
+        if (g_diagPrintReq) {  // panel `diag print`, after the reply is queued
+            g_diagPrintReq = false;
+            print_diag_page();
+            g_lastRxUs = now;
+        }
+        if (g_panelClose) {
+            g_panelClose = false;
+            if (g_rxActive) {
+                g_rxActive = false;
+                g_printer->finish();
+                g_band.finish();
+                g_printer->newPage();
+            }
+            uint8_t dump;
+            while (g_printer->takeReply(&dump, 1))
+                ;
+        }
 
         /* 2. Reply bytes back to the Apple II (C009 reads, SSC style).
-         * Never block: wready guards the shared FIFO. */
-        while (multicore_fifo_wready()) {
-            uint8_t b;
-            if (!g_printer->takeReply(&b, 1))
-                break;
-            multicore_fifo_push_blocking(b);
+         * Never block: wready guards the shared FIFO.  The panel uses
+         * the same FIFO and drains it from pump_apple_fifo. */
+        if (!panel_active()) {
+            while (multicore_fifo_wready()) {
+                uint8_t b;
+                if (!g_printer->takeReply(&b, 1))
+                    break;
+                multicore_fifo_push_blocking(b);
+            }
         }
 
         /* 3. Idle flush: the Apple II's driver buffers to end-of-page; if
@@ -1927,25 +2681,12 @@ int main() {
             g_printer->newPage();
         }
 
-        /* 4. Stream closed pages out (non-blocking).  Gated on net so an
-         * unconfigured radio cannot stall the loop; a page queued while
-         * offline waits for the link (band drops pages if it overflows). */
-        if ((g_band.streamActive() || g_band.streamable()) &&
-            iw_lwip_net_ready()) {
-            if (!g_band.streamActive())
-                tls_autodetect(false); /* before a page's first byte, not mid-page */
-            /* now arms the idle gate: the next page waits until the
-             * printer has finished the one it just accepted. */
-            g_jobs.page(&g_band, g_geom, nullptr, now);
-        } else if (!g_tlsProbed && !g_rxActive && iw_lwip_net_ready()) {
-            /* Idle: learn whether the printer wants TLS now, so the first
-             * byte of a print does not pay for the probe. */
-            tls_autodetect(true);
-        }
+        /* 4. Stream closed pages. sample and the diagnostic sheet both
+         * leave a finished page here. */
+        service_print_stream();
 
-        /* 5. Console + Apple II reset watch. */
+        /* 5. Console.  Reset is watched at the top of the loop. */
         console_poll();
-        check_a2_reset();
 
         /* 6. 1 Hz network tick. */
         if (now - last_us >= 1000000) {

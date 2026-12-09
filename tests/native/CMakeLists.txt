@@ -62,6 +62,22 @@ add_executable(newpage_test newpage_test.cpp)
 target_link_libraries(newpage_test PRIVATE iwcore)
 add_test(NAME newpage COMMAND newpage_test)
 
+add_executable(panel_page_test panel_page_test.cpp)
+target_link_libraries(panel_page_test PRIVATE iwcore)
+add_test(NAME panel_page COMMAND panel_page_test)
+
+add_executable(report_test report_test.cpp)
+target_link_libraries(report_test PRIVATE iwcore)
+add_test(NAME report COMMAND report_test)
+
+add_executable(diag_sheet_test diag_sheet_test.cpp)
+target_link_libraries(diag_sheet_test PRIVATE iwcore)
+add_test(NAME diag_sheet COMMAND diag_sheet_test)
+
+add_executable(apple_trig_test apple_trig_test.cpp)
+target_link_libraries(apple_trig_test PRIVATE iwcore)
+add_test(NAME apple_trig COMMAND apple_trig_test)
+
 # Graphics band spacing, atGround(), TraceLog.
 add_executable(graphics_trace_test graphics_trace_test.cpp)
 target_link_libraries(graphics_trace_test PRIVATE iwcore)

@@ -79,23 +79,62 @@ iw_err iw_http_resp_byte(iw_http_resp *r, uint8_t b);
 
 /* How many printer-uri-supported values `ipp find` keeps. */
 #define IW_IPP_URI_MAX 4
-/* Payload cap for one Get-Printer-Attributes body. */
-#define IW_IPP_CAPTURE_MAX 2048
+/* Payload cap for one Get-Printer-Attributes body. A full identity
+ * and capability reply does not fit in 2 KB. */
+#define IW_IPP_CAPTURE_MAX 8192
 
-/* Attributes `ipp find` prints and (later) shows on the Apple II.
- * Strings are NUL-terminated. Missing attributes stay empty. */
+/* Last Get-Printer-Attributes reply worth keeping for diagnostics and
+ * for a later phone-home report. Strings are NUL-terminated and joined
+ * with ", " when the printer sent more than one value. Missing text
+ * stays empty. Integers use -1 (or 0 for printer-state) when the
+ * attribute was absent. */
 typedef struct iw_ipp_attrs {
     char uri[IW_IPP_URI_MAX][128];
     int nuri;
-    char model[64];     /* printer-make-and-model */
-    char formats[96];   /* document-format-supported, ", "-joined */
-    char pwg[64];       /* pwg-raster-document-type-supported */
+    char model[80];            /* printer-make-and-model */
+    char name[64];             /* printer-name */
+    char info[96];             /* printer-info */
+    char device_id[240];       /* printer-device-id (MFG, MDL, CMD) */
+    char uuid[48];             /* printer-uuid */
+    char dns_sd[64];           /* printer-dns-sd-name */
+    char fw_name[48];          /* printer-firmware-name */
+    char fw_version[40];       /* string-version, else dotted octets */
+    char media_ready[96];      /* media-ready: paper loaded now */
+    char media_default[48];
+    char media_supported[160];
+    char formats[160];         /* document-format-supported */
+    char format_preferred[64];
+    char pwg[80];              /* pwg-raster-document-type-supported */
+    char pwg_res[80];          /* pwg-raster-document-resolution-supported */
+    char ipp_versions[48];
+    char ipp_features[128];
+    char security[64];         /* uri-security-supported */
+    char auth[64];             /* uri-authentication-supported */
+    char color_modes[80];      /* print-color-mode-supported */
+    char color_default[24];
+    char sides[48];
+    char compression[48];
+    char pdf_versions[32];
+    char operations[256];      /* operations-supported, decimal codes */
+    char state_reasons[96];
+    char charset[48];
+    char language[24];         /* natural-language-configured */
+    char kind[48];             /* printer-kind */
+    int state;                 /* 0 unknown, else printer-state enum */
+    int accepting;             /* -1 unknown, 0 no, 1 yes */
+    int color;                 /* -1 unknown, 0 no, 1 yes (color-supported) */
+    int ppm;                   /* -1 unknown */
+    int ppm_color;             /* -1 unknown */
 } iw_ipp_attrs;
 
 /* Walk a Get-Printer-Attributes body (IPP bytes, no HTTP framing).
- * Stops at 2048 bytes or the end-of-attributes tag. False when the
- * 8-byte IPP header is not present. */
+ * Stops at IW_IPP_CAPTURE_MAX bytes or the end-of-attributes tag.
+ * False when the 8-byte IPP header is not present. */
 bool iw_ipp_walk_attrs(const uint8_t *body, size_t len, iw_ipp_attrs *out);
+
+/* Newline-separated diagnostic lines for the fields that were present.
+ * No trailing newline after the last line. Returns the length written. */
+size_t iw_ipp_format_discovery(const iw_ipp_attrs *attrs, char *out, size_t cap);
 
 /* URI to save. Prefer a printer-uri-supported whose path has a "print"
  * segment (/ipp/print, not /ipp/printer). Otherwise the first supported

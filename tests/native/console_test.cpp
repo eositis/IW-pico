@@ -349,7 +349,39 @@ int main() {
     CHECK(h.rebooted);
     CHECK(!h.exec("status"));
 
-    // 17. whitespace-tolerant parsing
+    // 17. report email is stored; send uses it and never needs a URL
+    CHECK(!h.exec("report email"));
+    CHECK(h.said("(unset)"));
+    CHECK(!h.exec("report email not-an-email"));
+    CHECK(h.said("invalid"));
+    CHECK(h.cfg.report_email[0] == '\0');
+    CHECK(h.exec("report email owner@example.com"));
+    CHECK(!strcmp(h.cfg.report_email, "owner@example.com"));
+    {
+        iw_cfg back;
+        CHECK(iw_cfg_load(&h.f, &back));
+        CHECK(!strcmp(back.report_email, "owner@example.com"));
+    }
+    CHECK(!h.exec("report send"));
+    CHECK(h.said("not available"));
+    h.con.report_send = [](void *, char *buf, size_t cap) -> bool {
+        snprintf(buf, cap, "sent");
+        return true;
+    };
+    CHECK(!h.exec("report send"));
+    CHECK(h.said("sent"));
+    CHECK(h.exec("report send other@example.com"));
+    CHECK(!strcmp(h.cfg.report_email, "other@example.com"));
+    CHECK(h.said("ok"));
+    CHECK(h.said("sent"));
+    h.cfg.report_email[0] = '\0';
+    CHECK(!h.exec("report send"));
+    CHECK(h.said("set an email first"));
+    CHECK(h.exec("report email owner@example.com"));
+    CHECK(h.exec("factory"));
+    CHECK(h.cfg.report_email[0] == '\0');
+
+    // 18. whitespace-tolerant parsing
     CHECK(h.exec("   page    a4   "));
     CHECK(h.cfg.page_size == 1);
     CHECK(h.exec("ssid Leading and trailing  "));

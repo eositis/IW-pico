@@ -63,7 +63,8 @@ static bool sameCfg(const iw_cfg &a, const iw_cfg &b) {
            a.page_size == b.page_size && a.dpi == b.dpi &&
            a.color_mode == b.color_mode && a.pwg_color == b.pwg_color &&
            a.auto_lf == b.auto_lf && a.idle_flush_s == b.idle_flush_s &&
-           a.rollback_rows == b.rollback_rows && a.dns == b.dns;
+           a.rollback_rows == b.rollback_rows && a.dns == b.dns &&
+           !strcmp(a.report_email, b.report_email);
 }
 
 static bool hasMagic(const MockFlash &m, uint32_t sec) {
@@ -76,7 +77,7 @@ static bool hasMagic(const MockFlash &m, uint32_t sec) {
  * an older firmware had written it (the version field is covered by the
  * checksum).  Record layout: magic(4) ver(2) len(2) seq(4) payload(len)
  * crc(4), crc trailing the payload: v1/v2 len 251 crc at 263; v3 len 255
- * crc at 267. */
+ * crc at 267; v4 len 319 crc at 331. */
 static uint32_t crc32Of(const uint8_t *p, uint32_t n) {
     uint32_t c = 0xFFFFFFFFu;
     for (uint32_t i = 0; i < n; i++) {
@@ -90,17 +91,22 @@ static uint32_t crc32Of(const uint8_t *p, uint32_t n) {
 /* Restamp a freshly saved record as a v1/v2-era one: version, payload
  * length 251 (no dns field -- its bytes are overwritten by the CRC that
  * v1/v2 firmware put right behind the payload). */
-static void rewriteVer(MockFlash &m, uint32_t sec, uint16_t ver) {
+static void rewriteAs(MockFlash &m, uint32_t sec, uint16_t ver, uint16_t len) {
     uint8_t *r = m.mem.data() + sec;
     r[4] = (uint8_t)ver;
     r[5] = (uint8_t)(ver >> 8);
-    r[6] = 251;
-    r[7] = 0;
-    uint32_t c = crc32Of(r, 12 + 251);
-    r[263] = (uint8_t)c;
-    r[264] = (uint8_t)(c >> 8);
-    r[265] = (uint8_t)(c >> 16);
-    r[266] = (uint8_t)(c >> 24);
+    r[6] = (uint8_t)len;
+    r[7] = (uint8_t)(len >> 8);
+    uint32_t cpos = 12u + len;
+    uint32_t c = crc32Of(r, cpos);
+    r[cpos] = (uint8_t)c;
+    r[cpos + 1] = (uint8_t)(c >> 8);
+    r[cpos + 2] = (uint8_t)(c >> 16);
+    r[cpos + 3] = (uint8_t)(c >> 24);
+}
+
+static void rewriteVer(MockFlash &m, uint32_t sec, uint16_t ver) {
+    rewriteAs(m, sec, ver, 251);
 }
 
 int main() {
@@ -140,6 +146,7 @@ int main() {
     w.idle_flush_s = 15;
     w.rollback_rows = 352;
     w.dns = 0;
+    strcpy(w.report_email, "owner@example.com");
     CHECK(iw_cfg_save(&f, &w));
     iw_cfg r;
     CHECK(iw_cfg_load(&f, &r));
@@ -258,11 +265,18 @@ int main() {
     wd.dns = 0x08080808u;  // 8.8.8.8
     CHECK(iw_cfg_save(&f, &wd));
     uint32_t sdns = hasMagic(fl, SEC_A) ? SEC_A : SEC_B;
-    CHECK(fl.mem[sdns + 4] == 3 && fl.mem[sdns + 5] == 0);  // stamped v3
+    CHECK(fl.mem[sdns + 4] == 4 && fl.mem[sdns + 5] == 0);  // stamped v4
+    CHECK(fl.mem[sdns + 6] == 319 % 256 && fl.mem[sdns + 7] == 319 / 256);
     iw_cfg rdn;
     CHECK(iw_cfg_load(&f, &rdn));
     CHECK(rdn.dns == 0x08080808u);
     CHECK(!strcmp(rdn.ssid, "DnsNet"));
+    rewriteAs(fl, sdns, 3, 255);  // v3 had dns and no email
+    iw_cfg rv3e;
+    CHECK(iw_cfg_load(&f, &rv3e));
+    CHECK(rv3e.dns == 0x08080808u);
+    CHECK(rv3e.report_email[0] == '\0');
+    CHECK(!strcmp(rv3e.ssid, "DnsNet"));
     rewriteVer(fl, sdns, 2);  // strip the field the way v2 stored records
     iw_cfg rv2;
     CHECK(iw_cfg_load(&f, &rv2));

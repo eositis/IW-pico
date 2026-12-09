@@ -54,8 +54,10 @@ not 40, because in 40-column mode the Super Serial ROM echoes every
 output byte to the Apple II's screen (graphics data would draw glyphs
 and every `CHR$(7)` would ring the bell). With this card nothing you
 print appears on the Apple II screen; output goes to the paper only.
-Works in any slot of an IIe/IIc+/IIgs; on the IIGS the ROM enumerates as
-"your card".
+Works in any slot of an IIe, IIc+, or IIgs. On the IIgs the ROM
+enumerates as "your card", and Applesoft and ProDOS 8 print to it.
+The card is not yet compatible with GS/OS. By default GS/OS only
+supports an ImageWriter on the built-in serial ports.
 
 ## Build & flash
 
@@ -150,6 +152,36 @@ with the work it was built from.
 
 Settings persist — after a power cycle the card rejoins Wi-Fi and prints
 with no interaction.
+
+## Configure from the Apple II
+
+With the card in slot 1, at the Applesoft `]` prompt:
+
+```basic
+PR#1
+PRINT CHR$(27);"~P"
+```
+
+That opens the control panel stored on the card. Nothing has to be
+copied onto a ProDOS disk. The screen is 40 columns. `0` leaves the
+panel and returns output to the Apple II screen.
+
+The panel sets the same things as the USB console:
+
+- **1 Network** — SSID, password, DHCP or a static address, country,
+  DNS, plus scan and join.
+- **2 Printer** — discover a printer on the LAN, or find one by IP,
+  then dpi, color or mono, and letter or A4.
+- **3 Diagnostics** — turn the byte trace on or off, and view the
+  printer diagnostic report.
+- **4 Print sample page** — one canned page through the real print path.
+
+A diagnostic report needs a discovery first, so the pages include the
+printer the card actually found. From **2 Printer** choose **1
+discover**. Then **3 Diagnostics**, **3 view printer diagnostics**.
+Space or Return advances a page, `B` goes back. `P` prints that report
+on the printer. `S` sends it. Sending a diagnostic report is still
+being finalized.
 
 Full Apple II-side instructions, the complete console reference, and
 troubleshooting: **[docs/apple2-guide.md](docs/apple2-guide.md)**.

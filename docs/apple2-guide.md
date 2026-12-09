@@ -29,10 +29,12 @@ screen, and `PR#n` text does not appear there either — output goes to
 the paper only, like a real serial printer.
 
 On an Apple IIGS the slot ROM enumerates as **"your card"** in the slot
-map; classic desk accessory / Applesoft `PR#n` printer output talks to
-it exactly as on the IIe.
+map. Applesoft and ProDOS 8 `PR#n` output talks to the card the same
+way it does on a IIe. The card is not yet compatible with GS/OS. By
+default GS/OS only supports an ImageWriter on the built-in serial
+ports.
 
-So anything that talks to an SSC printer port works: `PR#n` / `Pr#n`,
+Under DOS and ProDOS, anything that talks to an SSC printer port works: `PR#n` / `Pr#n`,
 ProDOS `PR#n` boot, AppleWorks "ImageWriter" drivers, and any software
 emitting ImageWriter escape sequences (ESC @, ESC K n, backfeed
 graphics, superscripts, 1/6" and 8.5" forms tractors...).

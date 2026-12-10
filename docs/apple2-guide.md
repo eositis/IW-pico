@@ -302,12 +302,14 @@ associating; `connect h:p failed` — wrong IP/port or printer asleep;
 
 ## 6. Persistence
 
-Settings are journaled to a pair of dedicated flash sectors (double
-buffering, CRC + sequence numbers; the a2pico Wi-Fi credential area is
-left untouched). Power-cycling the Apple II loses nothing: the card
-boots, rejoins the network and prints. `factory` erases the journal;
-defaults: Letter, 300 dpi, color, auto-LF on, 8 s idle, DHCP,
-country US.
+Settings other than Wi-Fi are journaled to a pair of dedicated flash
+sectors (double buffering, CRC + sequence numbers) that sit immediately
+below a2pico's shared Wi-Fi record. The SSID and passphrase live in that
+shared record, so another a2pico firmware on the same card sees the same
+network. Power-cycling the Apple II loses nothing: the card boots,
+rejoins the network and prints. `factory` erases the journal and the
+shared Wi-Fi record; defaults: Letter, 300 dpi, color, auto-LF on, 8 s
+idle, DHCP, country US.
 
 Stored settings are versioned. Old (v1 and v2) records are read and
 upgraded on the fly: fields a record predates — like the v3 DNS

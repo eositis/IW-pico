@@ -19,10 +19,12 @@ the Apple II prints it.
 
 ## What it does
 
-- **Bus side (core 1):** vendored a2pico Super Serial Card emulation —
-  6551 ACIA registers, the authentic SSC ROM (`341-0065-A.bin`), and
-  slot I/O. Status follows the ACIA's TDRE, so when the Pico is busy the
-  Apple II driver simply waits: flow control comes for free.
+- **Bus side (core 1):** a2pico's PIO bus (fetched from Oliver Schmidt's
+  a2pico when the firmware is configured) plus the vendored Super Serial
+  Card emulation — 6551 ACIA registers, the authentic SSC ROM
+  (`341-0065-A.bin`), and slot I/O. Status follows the ACIA's TDRE, so
+  when the Pico is busy the Apple II driver simply waits: flow control
+  comes for free.
 - **Raster (core 0):** the ImageWriter command decoder from
   [gs2print](https://github.com/jawaidbazyar2/gs2print) renders into a
   *band paper* — a rolling window of ~11 in of page with backfeed
@@ -32,11 +34,11 @@ the Apple II prints it.
   transport slots, produced strictly as a stream. Color is the default
   and composites the 4 CMYK ribbon planes to `srgb24`. `color mono`
   collapses every ribbon strike to black and sends 8-bit gray.
-- **Config:** Wi-Fi SSID/PSK, country code, DHCP or static IP, the IPP
-  URI, page size, DPI, color mode, and tuning knobs live in a
-  double-buffered, CRC'd journal in two flash sectors — every console
-  change is saved, **everything survives a power cycle**. `factory`
-  wipes it back to defaults.
+- **Config:** country code, DHCP or static IP, the IPP URI, page size,
+  DPI, color mode, and tuning knobs live in a double-buffered, CRC'd
+  journal in two flash sectors. The SSID and passphrase live in a2pico's
+  shared Wi-Fi record. Every console change is saved, **everything
+  survives a power cycle**. `factory` wipes both back to defaults.
 - **Console:** a serial console over the Pico's USB port (USB-C, CDC
   ACM, 115200 8N1) to configure, test and diagnose everything.
 
@@ -71,9 +73,9 @@ cmake -B build-firmware -G Ninja \
       -DPICO_BOARD=a2pico2 -DIW_PICO_FIRMWARE=ON
 cmake --build build-firmware
 # → build-firmware/iw-pico.uf2 : hold BOOTSEL, plug in USB, drop the file
-# a2pico2 fixes the flash map at 2 MB. The SSID and passphrase then sit in
-# the same sector as Oliver Schmidt's other a2pico firmwares. The program
-# image is about 672 KB, so it also fits the RP2354B.
+# The journal sits in the two sectors under a2pico_flashsize(), which is
+# the shared Wi-Fi record. The program image is about 672 KB, so it also
+# fits the RP2354B.
 
 # host build: same engine + tests, no hardware needed
 cmake -B build-host
@@ -207,7 +209,7 @@ First-boot bench checklist: **[docs/hil-checklist.md](docs/hil-checklist.md)**.
 
 ```
 apple/      SSC ROM image + board glue for core 1
-pico/       firmware main, serial console, vendored a2pico bus core
+pico/       firmware main and the USB serial console
 iwcore/     ImageWriter decoder + band paper (from gs2print, modified)
 raster/     PWG/1.0 encoder (PackBits, color/mono)
 net/        HTTP/IPP chunking, JobStream, lwIP transport
@@ -219,6 +221,7 @@ scripts/    e2e driver
 
 ## License
 
-Firmware code: GPLv3 (derivative of gs2print and a2pico, both GPLv3).
+Firmware code: GPLv3 (derivative of gs2print). The a2pico bus library is
+fetched at firmware configure time (MIT).
 The vendored Apple Super Serial Card ROM is Apple's firmware; see
 `apple/LICENSE.super-serial-card`.

@@ -8,14 +8,19 @@ option(IW_PICO_FIRMWARE "Build the RP2350 a2pico firmware instead of host tools"
 
 if(IW_PICO_FIRMWARE)
   # ---- Firmware build: RP2350 (a2pico Lite W) ----------------------------
-  # add_subdirectory first: it exports PICO_BOARD_HEADER_DIRS to this scope
-  # and defers a2pico_init(), which creates the `a2pico` interface target
-  # (PIO sources + generated headers) once the project exists.
-  add_subdirectory(pico/a2pico a2pico_build)
+  # FetchContent first: a2pico's CMakeLists exports PICO_BOARD_HEADER_DIRS
+  # to this scope and defers a2pico_init(), which creates the `a2pico`
+  # interface target (PIO sources + generated headers) once the project
+  # exists. GIT_TAG main tracks Oliver's library; a pin would freeze the
+  # board headers and the shared Wi-Fi sector the way a vendored copy did.
+  # The host branch below does not fetch it.
+  include(FetchContent)
+  FetchContent_Declare(a2pico
+    GIT_REPOSITORY https://github.com/oliverschmidt/a2pico.git
+    GIT_TAG main)
+  FetchContent_MakeAvailable(a2pico)
 
-  # Board header is pico/a2pico/boards/a2pico2.h (2 MB). Oliver's other
-  # a2pico firmwares store Wi-Fi credentials at the end of a 2 MB map, and
-  # the RP2354B only has 2 MB. The Lite W's extra flash is left unused.
+  # Board header comes from the fetched a2pico tree (boards/a2pico2.h).
   # Must precede pico_sdk_import.cmake, which caches the pico/rp2040 default.
   # FORCE: an existing build directory may still have pico2_w cached.
   set(PICO_BOARD a2pico2 CACHE STRING "Board type" FORCE)
@@ -111,11 +116,11 @@ if(IW_PICO_FIRMWARE)
     COMMAND ${CMAKE_COMMAND} ${IW_STAMP_ARGS} -P ${IW_STAMP_SCRIPT}
     COMMENT "Committing iw-pico build stamp")
 
-  # Vendored upstream files compile warning-clean upstream but not under our
-  # -Wall -Wextra; keep them byte-identical and quiet instead of patching.
+  # Upstream files compile warning-clean upstream but not under our
+  # -Wall -Wextra; keep them unmodified and quiet instead of patching.
   set_source_files_properties(
     ${CMAKE_CURRENT_LIST_DIR}/apple/board.c
-    ${CMAKE_CURRENT_LIST_DIR}/pico/a2pico/a2pico2.c
+    ${a2pico_SOURCE_DIR}/a2pico2.c
     PROPERTIES COMPILE_OPTIONS "-Wno-unused-parameter;-Wno-ignored-qualifiers")
 
   # .incbin resolves the SSC ROM relative to the assembler CWD; give it the
@@ -224,6 +229,9 @@ else()
     cfg/cfg.c
     report/report.c)
   target_include_directories(iwcore PUBLIC ${CMAKE_CURRENT_LIST_DIR})
+  # Test double for a2pico_flashsize() on the 2 MB a2pico2 map (Wi-Fi
+  # record at 0x1FE000). The firmware calls the real function instead.
+  target_compile_definitions(iwcore PUBLIC IW_CFG_WIFI_OFF=0x1FE000u)
 
   enable_testing()  # must precede add_subdirectory for CTest to see tests
   add_subdirectory(tests/native)

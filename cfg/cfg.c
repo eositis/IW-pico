@@ -16,8 +16,7 @@
 #define CRC_OFF (REC_HDR + P_LEN) /* position in a current-version record */
 #define REC_BYTES (CRC_OFF + 4)
 #define REC_SIZE 512
-/* Immediately below a2pico's shared Wi-Fi sector. On the a2pico2 2 MB
- * map that sector is 0x1FE000; these two are 0x1FC000 and 0x1FD000. */
+/* Immediately below a2pico's shared Wi-Fi sector (a2pico_flashsize()). */
 #define SEC_A IW_CFG_SEC_A
 #define SEC_B IW_CFG_SEC_B
 #define SEC_SIZE IW_CFG_SEC_SIZE

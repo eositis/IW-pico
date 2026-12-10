@@ -9,10 +9,10 @@
  *
  * Console: USB CDC at 57600-equivalent usage; type `help`.
  *
- * Memory map note: printer and network settings live at flash offsets
- * 0x1FC000 / 0x1FD000 (see cfg/cfg.h). The SSID and passphrase are not in
- * that journal. They are a2pico's shared record at a2pico_flashsize()
- * (0x1FE000 on the 2 MB a2pico2 map). The journal sectors sit below it.
+ * Memory map note: printer and network settings live in the two flash
+ * sectors immediately below a2pico_flashsize() (see cfg/cfg.h). The SSID
+ * and passphrase are not in that journal. They are a2pico's shared
+ * record at a2pico_flashsize().
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -72,11 +72,6 @@ extern "C" void iw_mdns_on_answer(struct mdns_answer *ans, const char *varpart,
     iw_mdns_answer(&g_disc, (int)ans->info.type, domain,
                    (const uint8_t *)varpart, varlen, g_discTls);
 }
-
-static_assert(PICO_FLASH_SIZE_BYTES == 2u * 1024u * 1024u,
-              "build as a2pico2 so the Wi-Fi sector is the shared 2 MB one");
-static_assert(IW_CFG_SEC_B + IW_CFG_SEC_SIZE <= 0x1FE000u,
-              "settings journal overlaps a2pico's Wi-Fi sector");
 
 #include "iwcore/bandpaper.hpp"
 #include "iwcore/imagewriter.hpp"
@@ -1076,7 +1071,7 @@ void console_poll() {
  * single handler).  Reading the pin from core 0 is side-effect free and
  * lets us discard replies the host will never read.  Ink state survives:
  * a reset mid-page just ends with the idle flush. */
-constexpr int kPinReset = 27;  // GPIO_RESET in pico/a2pico/a2pico2.pio
+constexpr int kPinReset = 27;  // GPIO_RESET in oliverschmidt/a2pico a2pico2.pio
 
 void check_a2_reset() {
     static bool was_asserted = true;  // boots with /RESET asserted
@@ -2542,8 +2537,6 @@ int main() {
     }
 
     iw_cfg_load(iw_flash_store(), &g_cfg);
-    if (IW_CFG_SEC_B + IW_CFG_SEC_SIZE > a2pico_flashsize())
-        panic("settings sectors overlap a2pico wifi credentials");
     adopt_wifi_credentials();
 
     g_net = iw_lwip_acquire();  // slot 0 for the job stream

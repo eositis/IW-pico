@@ -28,13 +28,19 @@ extern "C" {
 #endif
 
 /* Alternate flash sectors for everything except the SSID and passphrase.
- * The firmware is built as board a2pico2, so a2pico's shared Wi-Fi record
- * is the second-to-last sector of a 2 MB part (0x1FE000). These two
- * sectors sit immediately below it. The last sector (0x1FF000) stays free
- * for RP2350-E10. Exposed for tests; the firmware writes nothing else here. */
-#define IW_CFG_SEC_A 0x1FC000u
-#define IW_CFG_SEC_B 0x1FD000u
+ * Those live in a2pico's shared Wi-Fi record. a2pico_flashsize() is that
+ * record's offset: the library already subtracts one sector, or two when
+ * RP2350-E10 reserves the last sector. These two sit immediately below it.
+ * Host tests define IW_CFG_WIFI_OFF so the same expressions stay constant
+ * without pulling in a2pico.h (that header needs the Pico SDK). Exposed
+ * for tests; the firmware writes nothing else here. */
 #define IW_CFG_SEC_SIZE 4096u
+#ifndef IW_CFG_WIFI_OFF
+uint32_t a2pico_flashsize(void);
+#define IW_CFG_WIFI_OFF a2pico_flashsize()
+#endif
+#define IW_CFG_SEC_B (IW_CFG_WIFI_OFF - IW_CFG_SEC_SIZE)
+#define IW_CFG_SEC_A (IW_CFG_WIFI_OFF - (2u * IW_CFG_SEC_SIZE))
 
 /* Flash access port. erase()/program() mirror the RP2350 bootrom
  * flash_range_erase / flash_range_program contracts (offsets absolute in

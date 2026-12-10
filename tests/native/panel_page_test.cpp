@@ -46,32 +46,42 @@ int main() {
     CHECK(iw_panel_wrap(body.c_str(), wrapped, sizeof wrapped) == 23);
     CHECK(iw_panel_pages(wrapped) == 2);
     iw_panel_format(wrapped, 1, page);
-    CHECK(strcmp(page[0], "L00") == 0);
-    CHECK(strcmp(page[21], "L21") == 0);
+    CHECK(strlen(page[0]) == IW_PANEL_COLS);
+    CHECK(std::strncmp(page[0], "IW-PICO SETUP", 13) == 0);
+    CHECK(std::strcmp(page[0] + (IW_PANEL_COLS - 6), "pg 1/2") == 0);
+    CHECK(strcmp(page[1], "----------------------------------------") == 0);
+    CHECK(strcmp(page[2], "L00") == 0);
+    CHECK(strcmp(page[21], "L19") == 0);
     CHECK(strcmp(page[22], "----------------------------------------") == 0);
-    CHECK(strcmp(page[23], "pg 1/2  SP next  P print  S send  B") == 0);
+    CHECK(strcmp(page[23], "space next  p print  s send  0 back") == 0);
     CHECK(strlen(page[23]) <= IW_PANEL_COLS);
     iw_panel_format(wrapped, 2, page);
-    CHECK(strcmp(page[0], "L22") == 0);
-    CHECK(page[1][0] == '\0');
-    CHECK(std::strstr(page[23], "pg 2/2") == page[23]);
-    CHECK(std::strstr(page[23], "SP next") != nullptr);
-    CHECK(std::strstr(page[23], "P print") != nullptr);
-    CHECK(std::strstr(page[23], "S send") != nullptr);
+    CHECK(std::strcmp(page[0] + (IW_PANEL_COLS - 6), "pg 2/2") == 0);
+    CHECK(strcmp(page[2], "L20") == 0);
+    CHECK(strcmp(page[3], "L21") == 0);
+    CHECK(strcmp(page[4], "L22") == 0);
+    CHECK(page[5][0] == '\0');
+    CHECK(std::strstr(page[23], "space next") != nullptr);
+    CHECK(std::strstr(page[23], "p print") != nullptr);
+    CHECK(std::strstr(page[23], "s send") != nullptr);
+    CHECK(std::strstr(page[23], "0 back") != nullptr);
 
     iw_panel_format(wrapped, 9, page);
-    CHECK(std::strstr(page[23], "pg 2/2") == page[23]);
+    CHECK(std::strcmp(page[0] + (IW_PANEL_COLS - 6), "pg 2/2") == 0);
 
     CHECK(iw_panel_wrap("", wrapped, sizeof wrapped) == 0);
     CHECK(iw_panel_pages("") == 1);
     iw_panel_format("", 1, page);
-    CHECK(page[0][0] == '\0');
-    CHECK(strcmp(page[23], "pg 1/1  SP next  P print  S send  B") == 0);
+    CHECK(page[2][0] == '\0');
+    CHECK(std::strcmp(page[0] + (IW_PANEL_COLS - 6), "pg 1/1") == 0);
+    CHECK(strcmp(page[23], "space next  p print  s send  0 back") == 0);
 
-    std::string many = repeat_line("L", 22 * 12);
-    CHECK(iw_panel_wrap(many.c_str(), wrapped, sizeof wrapped) == 22 * 12);
+    std::string many = repeat_line("L", IW_PANEL_BODY * 12);
+    CHECK(iw_panel_wrap(many.c_str(), wrapped, sizeof wrapped) == IW_PANEL_BODY * 12);
     iw_panel_format(wrapped, 12, page);
-    CHECK(strcmp(page[23], "pg 12/12  SP next  P print  S send  B") == 0);
+    CHECK(std::strcmp(page[0] + (IW_PANEL_COLS - 8), "pg 12/12") == 0);
+    CHECK(strcmp(page[2], "L220") == 0);
+    CHECK(strcmp(page[23], "space next  p print  s send  0 back") == 0);
     CHECK(strlen(page[23]) <= IW_PANEL_COLS);
 
     CHECK(iw_panel_wrap("a\n\nb", wrapped, sizeof wrapped) == 3);

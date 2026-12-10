@@ -64,6 +64,7 @@ class Bus:
         # COUT stores A at $C0FE.
         self.plant(0xFDED, [0x8D, 0xFE, 0xC0, 0x60])
         self.plant(0xFC58, [0x60])
+        self.plant(0xFC22, [0x60])  # VTAB
         # GETLN1 should not run in the scripted path. X = 0, RTS.
         self.plant(0xFD6F, [0xA2, 0x00, 0x60])
 
@@ -196,31 +197,33 @@ def check_loader(rom):
 
 
 def check_discover_back(rom, app):
-    """0 then Return, and Return alone, leave discovery without sending
-    `ipp discover 0`. The monitor line editor is not used."""
-    bus = Bus(rom, app, [ord("2"), ord("1"), ord("0"), 0x0D, ord("0"), ord("0")])
+    """The wait screen names the search. The result is a menu: 0 returns
+    to the printer menu, and 1-9 send that printer. No line editor."""
+    bus = Bus(rom, app, [ord("2"), ord("1"), ord("0"), ord("0"), ord("0")])
     run(bus, 0xC800)
     cmds = bus.commands
+    text = bytes(b & 0x7F for b in bus.cout)
     if b"ipp discover" not in cmds:
         raise SystemExit("discover was not sent: %s" % cmds)
-    if b"ipp discover 0" in cmds:
-        raise SystemExit("0 at the prompt was sent as a command: %s" % cmds)
+    if any(c.startswith(b"ipp discover ") for c in cmds):
+        raise SystemExit("0 was sent as a printer number: %s" % cmds)
+    if b"discovery in progress" not in text:
+        raise SystemExit("wait screen missing: %s" % text)
+    if b"esc back" in text:
+        raise SystemExit("discover offered esc back: %s" % text)
+    if b"0 Back" not in text or b"choice?" not in text:
+        raise SystemExit("discover result is not a menu: %s" % text)
     if cmds.count(b"screen") < 2:
         raise SystemExit("main menu was not redrawn after discover: %s" % cmds)
     if bus.getln:
         raise SystemExit("GETLN ran on the way out of discover")
 
-    bus = Bus(rom, app, [ord("2"), ord("1"), 0x0D, ord("0"), ord("0")])
-    run(bus, 0xC800)
-    if b"ipp discover 0" in bus.commands:
-        raise SystemExit("Return was sent as a choice: %s" % bus.commands)
-    if bus.getln:
-        raise SystemExit("GETLN ran on an empty discover line")
-
-    bus = Bus(rom, app, [ord("2"), ord("1"), ord("2"), 0x0D, ord(" "), ord("0"), ord("0")])
+    bus = Bus(rom, app, [ord("2"), ord("1"), ord("2"), ord(" "), ord("0"), ord("0")])
     run(bus, 0xC800)
     if b"ipp discover 2" not in bus.commands:
         raise SystemExit("printer number was not sent: %s" % bus.commands)
+    if bus.getln:
+        raise SystemExit("GETLN ran while choosing a printer")
 
 
 def check_diag_keys(rom, app):
@@ -277,7 +280,8 @@ def check_panel(rom, app):
     if bus.getln:
         raise SystemExit("GETLN ran during the key script")
     text = bytes(b & 0x7F for b in bus.cout)
-    for needle in (b"IW-PICO", b"NETWORK", b"1 SSID", b"queued"):
+    for needle in (b"IW-PICO SETUP", b"network", b"1 SSID", b"0 Back",
+                    b"choice?", b"queued", b"any key"):
         if needle not in text:
             raise SystemExit("screen missing %r\n%s" % (needle, text))
     cmds = bus.commands

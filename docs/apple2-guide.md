@@ -187,22 +187,27 @@ The card switches in a small bootstrap in place of the usual
 `$C800` printer ROM (the slot page, including the `PR#` entry, stays
 the Super Serial Card ROM, so printing is unchanged). That bootstrap
 reads the panel over the serial port into memory at `$9000` and runs
-it. The screen is 40 columns. The menu sets the same things as the USB
-console: network, printer, diagnostics, and a sample page. Diagnostics
-item 3 is `view printer diagnostics`. The pages are a full screen each
-so a photograph stands on its own. Space or Return advances, `B` goes
-back, `P` prints the same report on the Epson, and `S` sends it. `S`
-asks `email (return=saved)?`. Return uses the address already stored;
-typing an address stores it and then sends. The card posts one JSON
-report to `https://iwprint.ositis.lv/report`. The Wi-Fi passphrase is
-not in it. After `ipp find` or discover, those pages include the
+it. The screen is 40 columns. Every screen starts with `IW-PICO SETUP`
+on the left and a short word on the right, with a dashed rule under
+it. The menu sets the same things as the USB console: network,
+printer, diagnostics, and a sample page. `0` leaves a menu (`0 Exit`
+on the first screen, `0 Back` on the others). A typed line is
+cancelled with Esc. Diagnostics item 3 is `View printer diagnostics`.
+The pages are a full screen each so a photograph stands on its own.
+The page number is on the title row (`pg 2/7`). Space or Return
+advances, `0` goes back (`B` still does), `P` prints the same report
+on the Epson, and `S` sends it. `S` asks `email (return=saved)?`.
+Esc leaves that line without sending. Return uses the address already
+stored; typing an address stores it and then sends. The card posts one
+JSON report to `https://iwprint.ositis.lv/report`. The Wi-Fi passphrase
+is not in it. After `ipp find` or discover, those pages include the
 printer's published identity: make and model, device id, firmware, the
 paper size loaded now, and the protocols and subsets it advertised.
-The footer is `pg 2/7  SP next  P print  S send  B`.
+The footer is `space next  p print  s send  0 back`.
 
 Choosing Exit returns to the Applesoft prompt with output back on the
 screen (`PR#0`, or slot 3 again if 80-column mode was on). The panel
-uses `$8F00` through about `$99FF`. A very large Applesoft program that
+uses `$8F00` through about `$9F00`. A very large Applesoft program that
 occupied that memory is overwritten; `SAVE` it first. `ESC ~ S` is not
 affected.
 
@@ -241,7 +246,7 @@ help status ssid password country ipp net page dpi color
 | `country XX` | 2-letter ISO WLAN country code |
 | `ipp <uri>` | printer URI, `ipp://host[:port][/path]` |
 | `ipp find <ipv4>` | probe port 631 and save the queue (`/ipp/print` and the other usual paths). Prints the model and the formats the printer reported. The full discovery (firmware, loaded page size, protocols) is on the diagnostic pages |
-| `ipp discover` | list up to 4 printers (`_ipp._tcp`, then `_ipps._tcp`). The same address once, preferring the encrypted queue. With no printer saved, one match is probed and saved; several are matched to color or mono. A printer that is already saved is probed again so the diagnostic pages get its identity, firmware, and loaded page size; the saved queue is left as it is. `ipp discover <n>` saves that one. On the card, Return, Escape, or `0` then Return at the printer-number prompt goes back to the printer menu. The card reads that line itself and does not call the monitor line editor. Also runs by itself once Wi-Fi is up and no queue is set |
+| `ipp discover` | list up to 4 printers (`_ipp._tcp`, then `_ipps._tcp`). The same address once, preferring the encrypted queue. With no printer saved, one match is probed and saved; several are matched to color or mono. A printer that is already saved is probed again so the diagnostic pages get its identity, firmware, and loaded page size; the saved queue is left as it is. `ipp discover <n>` saves that one. On the card the search screen says `discovery in progress`. The result is a menu: `1`–`9` saves that printer and `0` returns to the printer menu. Also runs by itself once Wi-Fi is up and no queue is set |
 | `net` / `net dhcp` / `net static ip gw mask` | IP configuration |
 | `net dns <ipv4>` / `net dns clear` | DNS resolver override (default: DHCP server, gateway when static) |
 | `page letter` / `page a4` | page size |

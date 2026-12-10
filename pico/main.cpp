@@ -75,6 +75,7 @@ extern "C" void iw_mdns_on_answer(struct mdns_answer *ans, const char *varpart,
 
 #include "iwcore/bandpaper.hpp"
 #include "iwcore/imagewriter.hpp"
+#include "iwcore/textsheet.hpp"
 #include "iwcore/tracelog.hpp"
 #include "net/http_ipp.h"
 #include "net/jobstream.h"
@@ -795,18 +796,17 @@ bool pump_apple_byte(uint8_t b) {
 
 static void service_print_stream(void);
 
-/* Queue one text sheet the way `sample` does: ESC @, CR+LF lines, a form
- * feed, then finish. The main loop ships that closed page. sample is four
- * lines and fits in the band ring. A diagnostic sheet does not, so when
- * the ring fills we run that same streamer until it has taken some rows,
- * then keep painting. The form feed always happens before we return;
- * without it the printer never ejects. */
+/* Queue one text sheet: reset, two blank lines, CR+LF text, form feed.
+ * The blank lines clear the top of the sheet. The ET-4850 leaves the
+ * first few millimetres unprinted, so a line that starts on pixel 0
+ * never appears. The pacing that keeps the small color ring from
+ * shearing the letters is in iwcore/textsheet.hpp (host-tested in
+ * sheet_ring_test); this supplies the streamer and the timeouts.
+ * The form feed always happens before we return; without it the printer
+ * never ejects. */
 void print_text_sheet(const char *txt) {
-    static const char crlf[2] = {'\r', '\n'};
-    static const uint8_t esc_at[2] = {0x1b, '@'};
-    static const uint8_t ff = 0x0c;
-    const char *p = txt ? txt : "";
     absolute_time_t deadline = make_timeout_time_ms(30000);
+    absolute_time_t stallUntil = make_timeout_time_ms(0);
 
     if (g_rxActive) {
         g_rxActive = false;
@@ -823,49 +823,21 @@ void print_text_sheet(const char *txt) {
         service_print_stream();
         sleep_ms(2);
     }
-    /* Room is checked before every byte, as the Apple II pump does. The
-     * ImageWriter wraps at column 80 by itself, so a single character can
-     * feed a line and ink a new row; checking once per source line let a
-     * long line overrun the ring and drop whole pixel rows. */
-    auto put = [&](const uint8_t *b, size_t n) {
-        for (size_t i = 0; i < n; i++) {
-            if (g_band.backpressured(g_burstRows)) {
-                /* Before the job claims the page, the connect and the
-                 * printer-idle wait are still ahead of us. After, the
-                 * streamer only needs a moment to free rows. */
-                absolute_time_t until = make_timeout_time_ms(
+    iw_text_sheet(
+        *g_printer, g_band, txt,
+        [] { return g_band.streamActive() || iw_lwip_net_ready(); },
+        [&](bool first) {
+            if (first)
+                stallUntil = make_timeout_time_ms(
                     g_band.streamActive() ? 60000 : 50000);
-                while (g_band.backpressured(g_burstRows) &&
-                       !time_reached(until)) {
-                    watchdog_update();
-                    service_print_stream();
-                    sleep_ms(2);
-                }
-            }
-            g_printer->write(b + i, 1);
-        }
-        watchdog_update();
-    };
-    put(esc_at, sizeof esc_at);
-    while (*p) {
-        const char *nl = strchr(p, '\n');
-        const char *end = nl ? nl : p + strlen(p);
-        size_t len = (size_t)(end - p);
-        size_t off = 0;
-        if (len && p[len - 1] == '\r')
-            len--;
-        do {
-            size_t take = len - off > 128 ? 128 : len - off;
-            if (take)
-                put(reinterpret_cast<const uint8_t *>(p) + off, take);
-            put(reinterpret_cast<const uint8_t *>(crlf), 2);
-            off += take;
-        } while (off < len);
-        p = nl ? nl + 1 : end;
-    }
-    g_printer->write(&ff, 1);
-    g_printer->finish();
-    g_band.finish();
+            if (time_reached(stallUntil))
+                return false;
+            watchdog_update();
+            service_print_stream();
+            sleep_ms(2);
+            return true;
+        });
+    watchdog_update();
 }
 
 void print_status_page() {
@@ -1988,21 +1960,25 @@ bool console_sample(void *, char *out, size_t cap) {
         snprintf(out, cap, "sample: Apple II page in progress");
         return false;
     }
-    static const char *lines[] = {
-        "iw-pico self-test\r\n",
-        "01234567890123456789012345678901234567890123456789012345678901234"
-        "567890123456789\r\n",
-        "The quick brown fox jumps over the lazy dog.\r\n",
-        "abcdefghijklmnopqrstuvwxyz !@#$%^&*()\r\n",
-    };
-    const uint8_t esc_at[2] = {0x1b, '@'};
-    g_printer->write(esc_at, sizeof esc_at);
-    for (const char *s : lines)
-        g_printer->write((const uint8_t *)s, strlen(s));
-    const uint8_t ff = 0x0c;
-    g_printer->write(&ff, 1);
-    g_printer->finish();
-    g_band.finish();
+    char body[512];
+    /* print_text_sheet supplies ESC @, the CR+LF on each line, and the
+     * form feed, and it streams while painting so the row ring does not
+     * overwrite the top of the sheet. */
+    snprintf(body, sizeof body,
+             "IW-pico build %u\n"
+             "by Elmars Ositis.\n"
+             "additional contributors:\n"
+             "SSC, a2pico networking - Oliver Schmidt\n"
+             "gs2print - Jawaid Bazyar\n"
+             "--------------------\n"
+             "\n"
+             "IW-pico self-test\n"
+             "01234567890123456789012345678901234567890123456789"
+             "012345678901234567890123456789\n"
+             "The quick brown fox jumps over the lazy dog.\n"
+             "abcdefghijklmnopqrstuvwxyz !@#$%%^&*()\n",
+             (unsigned)IW_BUILD_NUM);
+    print_text_sheet(body);
     snprintf(out, cap, "sample: queued %d page(s) (%s)",
              g_band.pagesQueued(),
              iw_lwip_net_ready() ? "sending" : "held: net down");
@@ -2137,7 +2113,13 @@ static void panel_screen(char *out, size_t cap) {
         fmt_host(g_cfg.dns, dns, sizeof dns);
     else
         snprintf(dns, sizeof dns, "auto");
-    add_cr(out, cap, &n, "%-31s b%u", "IW-PICO SETUP", (unsigned)IW_BUILD_NUM);
+    {
+        char build[12];
+        char title[IW_PANEL_COLS + 1];
+        snprintf(build, sizeof build, "b%u", (unsigned)IW_BUILD_NUM);
+        iw_panel_title(title, build);
+        add_cr(out, cap, &n, "%s", title);
+    }
     add_cr(out, cap, &n, "----------------------------------------");
     add_cr(out, cap, &n, "NET  %s%s %s", ns, ip, how);
     add_cr(out, cap, &n, "SSID %s", g_cfg.ssid[0] ? g_cfg.ssid : "(none)");
@@ -2162,6 +2144,18 @@ static void panel_screen(char *out, size_t cap) {
     add_cr(out, cap, &n, "0 Exit");
     add_cr(out, cap, &n, "----------------------------------------");
     add_cr(out, cap, &n, "choice?");
+    {
+        int rows = 0;
+        for (size_t i = 0; i < n; i++)
+            if (out[i] == '\r')
+                rows++;
+        while (rows < 23 && n + 2 < cap) {
+            out[n++] = '\r';
+            out[n] = '\0';
+            rows++;
+        }
+    }
+    add_cr(out, cap, &n, "http://github.com/eositis/IW-pico");
     if (n + 3 < cap)
         memcpy(out + n, ".\r", 3);
 }
@@ -2177,6 +2171,9 @@ static void fill_diag_text(char *raw, size_t cap) {
         return;
     board_stats(&bs);
     raw[0] = '\0';
+    diag_add(raw, cap, &n, "IW-pico build %u\n", (unsigned)IW_BUILD_NUM);
+    diag_add(raw, cap, &n, "Printer diagnostic info\n");
+    diag_add(raw, cap, &n, "--------------------\n");
     if (g_netState == NET_CONNECTING)
         ns = "joining";
     else if (g_netState == NET_LINKED)

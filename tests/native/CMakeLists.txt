@@ -57,6 +57,11 @@ add_executable(band_backpressure_test band_backpressure_test.cpp)
 target_link_libraries(band_backpressure_test PRIVATE iwcore)
 add_test(NAME band_backpressure COMMAND band_backpressure_test)
 
+# Text sheets (sample, diagnostics) through the small color ring.
+add_executable(sheet_ring_test sheet_ring_test.cpp)
+target_link_libraries(sheet_ring_test PRIVATE iwcore)
+add_test(NAME sheet_ring COMMAND sheet_ring_test)
+
 # Idle-flush page close sends the head to the top of the next sheet.
 add_executable(newpage_test newpage_test.cpp)
 target_link_libraries(newpage_test PRIVATE iwcore)

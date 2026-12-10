@@ -7,13 +7,20 @@
 ;          ZP $06-$0B restored. JMP $E003 (Applesoft warm start).
 ;          The stack is reset on entry; the stock ROM's COUT frame is dropped
 ;          because the three output paths leave different depths on it.
-; Zero page used: $06/$07 port, $08/$09 string pointer. Both saved by the loader.
-; Memory: $8F00-$8F12 scratch, $0200 line, $0300-$0380 command build, this image.
+; Zero page used: $06/$07 port, $08/$09 string pointer, $0A/$0B menu list.
+;          All three pairs are saved by the loader and restored on exit.
+; Memory: $8F00-$8F18 scratch, $0200 line, $0300-$0380 command build, this image.
+;          $8F13 is 1 when the line editor was cancelled with Esc.
+;          $8F14 is the title-word length while a screen is drawn.
+;          $8F15 is the discovery-line index while that list is drawn.
+;          $8F16 is 1 when a "choice?" line was printed; $8F17/$8F18 keep
+;          CH/CV so the cursor can return there after a footer.
 ; Verified: apple2/panel/sim_boot.py
 
 COUT     = $FDED
 HOME     = $FC58
 KEYIN    = $FD1B
+VTAB     = $FC22
 GETLN1   = $FD6F
 WARM     = $E003
 
@@ -89,74 +96,18 @@ main_loop:
     ldy #>s_sample
     jsr ptr_ay
     jsr send_str
-    jsr show_reply
-    jsr KEYIN
+    jsr show_result
     jmp main_loop
 
 ; --- network ---------------------------------------------------------------
 net_menu:
-    jsr home
-    lda #<t_net
-    ldy #>t_net
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<m_rule
-    ldy #>m_rule
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<n1
-    ldy #>n1
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<n2
-    ldy #>n2
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<n3
-    ldy #>n3
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<n4
-    ldy #>n4
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<n5
-    ldy #>n5
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<n6
-    ldy #>n6
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<n7
-    ldy #>n7
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<n8
-    ldy #>n8
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<m_back
-    ldy #>m_back
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<m_choice
-    ldy #>m_choice
-    jsr ptr_ay
-    jsr print_str
-    jsr KEYIN
-    and #$7F
+    lda #<net_items
+    sta $0A
+    lda #>net_items
+    sta $0B
+    lda #<w_network
+    ldy #>w_network
+    jsr menu
     cmp #'0'
     bne @k
     jmp main_loop
@@ -180,6 +131,9 @@ net_menu:
     jmp net_menu
 
 do_ssid:
+    lda #<w_ssid
+    ldy #>w_ssid
+    jsr prompt_screen
     lda #<ask_ssid
     ldy #>ask_ssid
     jsr ptr_ay
@@ -197,6 +151,9 @@ do_ssid:
     jmp after_net
 
 do_pw:
+    lda #<w_password
+    ldy #>w_password
+    jsr prompt_screen
     lda #<ask_pw
     ldy #>ask_pw
     jsr ptr_ay
@@ -209,6 +166,8 @@ do_pw:
     and #$7F
     cmp #$0D
     beq @done
+    cmp #$1B
+    beq @esc
     cmp #$08
     beq @bs
     tay
@@ -236,6 +195,9 @@ do_pw:
     lda #$88
     jsr COUT
     jmp @k
+@esc:
+    pla
+    jmp net_menu
 @done:
     pla
     tax
@@ -256,6 +218,9 @@ do_dhcp:
     jmp after_net
 
 do_static:
+    lda #<w_static
+    ldy #>w_static
+    jsr prompt_screen
     lda #<ask_ip
     ldy #>ask_ip
     jsr ptr_ay
@@ -298,6 +263,9 @@ do_static:
     jmp after_net
 
 do_cc:
+    lda #<w_country
+    ldy #>w_country
+    jsr prompt_screen
     lda #<ask_cc
     ldy #>ask_cc
     jsr ptr_ay
@@ -312,10 +280,16 @@ do_cc:
     jmp after_net
 
 do_dns:
+    lda #<w_dns
+    ldy #>w_dns
+    jsr prompt_screen
     lda #<ask_dns
     ldy #>ask_dns
     jsr ptr_ay
     jsr ask
+    lda $8F13
+    jne net_menu
+    lda $8F10
     bne @set
     lda #<s_dnsclear
     ldy #>s_dnsclear
@@ -337,6 +311,9 @@ do_scan:
     jmp after_net
 
 do_join:
+    lda #<w_join
+    ldy #>w_join
+    jsr prompt_screen
     lda #<ask_join
     ldy #>ask_join
     jsr ptr_ay
@@ -349,64 +326,18 @@ do_join:
     jmp after_net
 
 after_net:
-    jsr show_reply
-    jsr KEYIN
+    jsr show_result
     jmp net_menu
 
 ; --- printer ---------------------------------------------------------------
 prn_menu:
-    jsr home
-    lda #<t_prn
-    ldy #>t_prn
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<p1
-    ldy #>p1
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<p2
-    ldy #>p2
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<p3
-    ldy #>p3
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<p4
-    ldy #>p4
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<p5
-    ldy #>p5
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<p6
-    ldy #>p6
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<p7
-    ldy #>p7
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<m_back
-    ldy #>m_back
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<m_choice
-    ldy #>m_choice
-    jsr ptr_ay
-    jsr print_str
-    jsr KEYIN
-    and #$7F
+    lda #<prn_items
+    sta $0A
+    lda #>prn_items
+    sta $0B
+    lda #<w_printer
+    ldy #>w_printer
+    jsr menu
     cmp #'0'
     bne @k
     jmp main_loop
@@ -418,33 +349,86 @@ prn_menu:
     cmp #'3'
     jeq do_dpi
     cmp #'4'
-    jeq do_color
+    jeq color_menu
     cmp #'5'
-    jeq do_mono
-    cmp #'6'
-    jeq do_letter
-    cmp #'7'
-    jeq do_a4
+    jeq page_menu
     jmp prn_menu
 
+color_menu:
+    lda #<color_items
+    sta $0A
+    lda #>color_items
+    sta $0B
+    lda #<w_color
+    ldy #>w_color
+    jsr menu
+    cmp #'0'
+    jeq prn_menu
+    cmp #'1'
+    jeq do_color
+    cmp #'2'
+    jeq do_mono
+    jmp color_menu
+
+page_menu:
+    lda #<page_items
+    sta $0A
+    lda #>page_items
+    sta $0B
+    lda #<w_page
+    ldy #>w_page
+    jsr menu
+    cmp #'0'
+    jeq prn_menu
+    cmp #'1'
+    jeq do_letter
+    cmp #'2'
+    jeq do_a4
+    jmp page_menu
+
+; Browse first, with a status line. The reply is a menu: the lines the
+; card sent, then 0 Back, a rule, and choice?. 1-9 send that printer.
 do_disc:
-    jsr home
+    lda #<w_printer
+    ldy #>w_printer
+    jsr frame
+    lda #<m_busy
+    ldy #>m_busy
+    jsr ptr_ay
+    jsr print_line
     lda #<s_disc
     ldy #>s_disc
     jsr ptr_ay
     jsr send_str
-    jsr show_reply
-    lda #<ask_pick
-    ldy #>ask_pick
+    jsr collect_disc
+@show:
+    lda #<w_printer
+    ldy #>w_printer
+    jsr frame
+    jsr print_disc
+    lda #<m_back
+    ldy #>m_back
     jsr ptr_ay
-    jsr ask
-    jeq prn_menu
-    cpx #1
-    bne @go
-    lda $0200
+    jsr print_line
+    lda #<m_rule
+    ldy #>m_rule
+    jsr ptr_ay
+    jsr print_line
+    lda #<m_choice
+    ldy #>m_choice
+    jsr ptr_ay
+    jsr print_str
+    jsr KEYIN
+    and #$7F
     cmp #'0'
     jeq prn_menu
-@go:
+    cmp #'1'
+    bcc @show
+    cmp #':'
+    bcs @show
+    sta $0200
+    lda #1
+    sta $8F10
     lda #<p_disc
     ldy #>p_disc
     jsr ptr_ay
@@ -452,6 +436,9 @@ do_disc:
     jmp after_prn
 
 do_find:
+    lda #<w_find
+    ldy #>w_find
+    jsr prompt_screen
     lda #<ask_find
     ldy #>ask_find
     jsr ptr_ay
@@ -464,6 +451,9 @@ do_find:
     jmp after_prn
 
 do_dpi:
+    lda #<w_dpi
+    ldy #>w_dpi
+    jsr prompt_screen
     lda #<ask_dpi
     ldy #>ask_dpi
     jsr ptr_ay
@@ -504,44 +494,18 @@ do_a4:
     jmp after_prn
 
 after_prn:
-    jsr show_reply
-    jsr KEYIN
+    jsr show_result
     jmp prn_menu
 
 ; --- diagnostics -----------------------------------------------------------
 diag_menu:
-    jsr home
-    lda #<t_diag
-    ldy #>t_diag
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<d1
-    ldy #>d1
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<d2
-    ldy #>d2
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<d3
-    ldy #>d3
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<m_back
-    ldy #>m_back
-    jsr ptr_ay
-    jsr print_str
-    jsr crout
-    lda #<m_choice
-    ldy #>m_choice
-    jsr ptr_ay
-    jsr print_str
-    jsr KEYIN
-    and #$7F
+    lda #<diag_items
+    sta $0A
+    lda #>diag_items
+    sta $0B
+    lda #<w_diag
+    ldy #>w_diag
+    jsr menu
     cmp #'0'
     bne @k
     jmp main_loop
@@ -569,8 +533,7 @@ do_troff:
     jmp after_diag
 
 after_diag:
-    jsr show_reply
-    jsr KEYIN
+    jsr show_result
     jmp diag_menu
 
 do_pages:
@@ -582,6 +545,8 @@ do_pages:
     jsr show_reply
     jsr KEYIN
     and #$7F
+    cmp #'0'
+    jeq diag_menu
     cmp #'B'
     jeq diag_menu
     cmp #'b'
@@ -613,10 +578,16 @@ do_pages:
     jsr send_str
     jmp @hold
 @snd:
+    lda #<w_email
+    ldy #>w_email
+    jsr prompt_screen
     lda #<ask_mail
     ldy #>ask_mail
     jsr ptr_ay
     jsr ask
+    lda $8F13
+    jne @page
+    lda $8F10
     jeq @saved
     lda #<p_send
     ldy #>p_send
@@ -629,9 +600,7 @@ do_pages:
     jsr ptr_ay
     jsr send_str
 @hold:
-    jsr home
-    jsr show_reply
-    jsr KEYIN
+    jsr show_result
     jmp @page
 
 send_diag:
@@ -742,6 +711,8 @@ home:
 ; KEYIN plus our own echo is the same path the menus already use.
 ; Clobbers A, X, Y. NMOS 6502.
 ask:
+    lda #0
+    sta $8F13
     jsr print_str
     lda #40
     sta $21
@@ -785,6 +756,8 @@ ask:
     jmp @k
 @esc:
     pla
+    lda #1
+    sta $8F13
     ldx #0
     beq @fin
 @cr:
@@ -895,6 +868,124 @@ crout:
     lda #$8D
     jmp COUT
 
+; Print ($08) and land on the next row. A full 40-column line has already
+; wrapped, and a Return on the last row would scroll through the screen holes.
+print_line:
+    jsr print_str
+    lda $25
+    cmp #23
+    bcs @stay
+    lda $24
+    beq @stay
+    jmp crout
+@stay:
+    rts
+
+; Length of ($08) in A. Y clobbered.
+strlen_08:
+    ldy #0
+@l:
+    lda ($08), y
+    beq @d
+    iny
+    jmp @l
+@d:
+    tya
+    rts
+
+; Home, then "IW-PICO SETUP" with the word in A/Y flush right, then a rule.
+; The right-hand word is at most 27 characters.
+frame:
+    pha
+    tya
+    pha
+    jsr home
+    lda #<t_brand
+    ldy #>t_brand
+    jsr ptr_ay
+    jsr print_str
+    pla
+    sta $09
+    pla
+    sta $08
+    jsr strlen_08
+    sta $8F14
+    lda #27
+    sec
+    sbc $8F14
+    bcc @word
+    beq @word
+    tax
+@sp:
+    lda #$A0
+    jsr COUT
+    dex
+    bne @sp
+@word:
+    jsr print_line
+    lda #<m_rule
+    ldy #>m_rule
+    jsr ptr_ay
+    jmp print_line
+
+; ($0A) is a list of string addresses ending in a 0 word. A/Y is the
+; right-hand title word. Returns the key in A, high bit clear.
+menu:
+    jsr frame
+    ldy #0
+@next:
+    lda ($0A), y
+    sta $08
+    iny
+    lda ($0A), y
+    sta $09
+    iny
+    lda $08
+    ora $09
+    beq @foot
+    tya
+    pha
+    jsr print_line
+    pla
+    tay
+    jmp @next
+@foot:
+    lda #<m_rule
+    ldy #>m_rule
+    jsr ptr_ay
+    jsr print_line
+    lda #<m_choice
+    ldy #>m_choice
+    jsr ptr_ay
+    jsr print_str
+    jsr KEYIN
+    and #$7F
+    rts
+
+; Title in A/Y, then the "esc back" legend on its own line.
+prompt_screen:
+    jsr frame
+    lda #<m_esc
+    ldy #>m_esc
+    jsr ptr_ay
+    jmp print_line
+
+; A reply that is already waiting on the port, then "any key".
+show_result:
+    lda #<w_result
+    ldy #>w_result
+    jsr frame
+    jsr show_reply
+    lda #<m_rule
+    ldy #>m_rule
+    jsr ptr_ay
+    jsr print_line
+    lda #<m_any
+    ldy #>m_any
+    jsr ptr_ay
+    jsr print_line
+    jmp KEYIN
+
 ; Print $0200. A Return on the last row scrolls, and on this IIgs that
 ; scroll copies 80 columns through the screen holes and smashes the
 ; bottom of the page. A full 40-character line already wrapped inside
@@ -915,11 +1006,18 @@ print_0200:
     tay
     jmp @l
 @end:
+    tya
+    pha
+    jsr note_choice
+    pla
+    tay
     lda $25
     cmp #23
     bcs @stay
     cpy #0
-    beq crout
+    bne @col
+    jmp crout
+@col:
     lda $24
     beq @stay
     jmp crout
@@ -951,6 +1049,8 @@ read_line:
     rts
 
 show_reply:
+    lda #0
+    sta $8F16
 @l:
     jsr read_line
     lda $0200
@@ -961,6 +1061,112 @@ show_reply:
 @show:
     jsr print_0200
     jmp @l
+@d:
+    lda $8F16
+    beq @out
+    lda $8F18
+    sta $25
+    jsr VTAB
+    lda $8F17
+    sta $24
+@out:
+    rts
+
+; Remember the cursor when this line is exactly "choice?". The home
+; screen prints a footer after that prompt; VTAB brings the cursor back.
+note_choice:
+    ldy #0
+@c:
+    lda m_choice, y
+    beq @end
+    cmp $0200, y
+    bne @no
+    iny
+    jmp @c
+@end:
+    lda $0200, y
+    bne @no
+    lda $24
+    sta $8F17
+    lda $25
+    sta $8F18
+    lda #1
+    sta $8F16
+@no:
+    rts
+
+; Read the discover reply into disc_text. A lone "." ends it. At most
+; 16 lines are kept; the rest are discarded so the terminator is still read.
+collect_disc:
+    lda #0
+    sta disc_count
+@l:
+    jsr read_line
+    lda $0200
+    cmp #'.'
+    bne @keep
+    lda $0201
+    beq @d
+@keep:
+    lda disc_count
+    cmp #16
+    bcs @l
+    jsr disc_ptr
+    jsr copy_line
+    inc disc_count
+    jmp @l
+@d:
+    rts
+
+; A = line index. ($08) = disc_text + index * 41. Clobbers A, X.
+disc_ptr:
+    pha
+    lda #<disc_text
+    sta $08
+    lda #>disc_text
+    sta $09
+    pla
+    beq @d
+    tax
+@m:
+    lda $08
+    clc
+    adc #41
+    sta $08
+    lda $09
+    adc #0
+    sta $09
+    dex
+    bne @m
+@d:
+    rts
+
+; Copy the NUL-terminated line at $0200 to ($08), at most 40 characters.
+copy_line:
+    ldy #0
+@c:
+    lda $0200, y
+    sta ($08), y
+    beq @d
+    iny
+    cpy #40
+    bcc @c
+    lda #0
+    sta ($08), y
+@d:
+    rts
+
+print_disc:
+    lda #0
+    sta $8F15
+@p:
+    lda $8F15
+    cmp disc_count
+    bcs @d
+    jsr disc_ptr
+    jsr print_line
+    inc $8F15
+    jmp @p
 @d:
     rts
 
@@ -1067,29 +1273,47 @@ p_dpi:      .asciiz "dpi "
 p_disc:     .asciiz "ipp discover "
 lit_static: .asciiz "net static "
 dpre:       .asciiz "diag "
-t_net:      .asciiz "NETWORK"
-t_prn:      .asciiz "PRINTER"
-t_diag:     .asciiz "DIAGNOSTICS"
+t_brand:    .asciiz "IW-PICO SETUP"
+w_network:  .asciiz "network"
+w_printer:  .asciiz "printer"
+w_diag:     .asciiz "diagnostics"
+w_ssid:     .asciiz "ssid"
+w_password: .asciiz "password"
+w_static:   .asciiz "static"
+w_country:  .asciiz "country"
+w_dns:      .asciiz "dns"
+w_join:     .asciiz "join"
+w_find:     .asciiz "find"
+w_dpi:      .asciiz "dpi"
+w_email:    .asciiz "email"
+w_result:   .asciiz "result"
 m_rule:     .asciiz "----------------------------------------"
+m_esc:      .asciiz "esc back"
+m_busy:     .asciiz "discovery in progress"
+m_any:      .asciiz "any key"
 n1:         .asciiz "1 SSID"
-n2:         .asciiz "2 password"
+n2:         .asciiz "2 Password"
 n3:         .asciiz "3 DHCP"
-n4:         .asciiz "4 static ip"
-n5:         .asciiz "5 country"
+n4:         .asciiz "4 Static address"
+n5:         .asciiz "5 Country"
 n6:         .asciiz "6 DNS"
-n7:         .asciiz "7 scan"
-n8:         .asciiz "8 join"
-p1:         .asciiz "1 discover"
-p2:         .asciiz "2 find by ip"
-p3:         .asciiz "3 dpi"
-p4:         .asciiz "4 color"
-p5:         .asciiz "5 mono"
-p6:         .asciiz "6 letter"
-p7:         .asciiz "7 a4"
-d1:         .asciiz "1 trace on"
-d2:         .asciiz "2 trace off"
-d3:         .asciiz "3 view printer diagnostics"
-m_back:     .asciiz "0 back"
+n7:         .asciiz "7 Scan"
+n8:         .asciiz "8 Join"
+p1:         .asciiz "1 Discover"
+p2:         .asciiz "2 Find by IP"
+p3:         .asciiz "3 DPI"
+p4:         .asciiz "4 select color/mono"
+p5:         .asciiz "5 select page size"
+c1:         .asciiz "1 Color"
+c2:         .asciiz "2 Mono"
+g1:         .asciiz "1 Letter"
+g2:         .asciiz "2 A4"
+w_color:    .asciiz "color"
+w_page:     .asciiz "page"
+d1:         .asciiz "1 Trace on"
+d2:         .asciiz "2 Trace off"
+d3:         .asciiz "3 View printer diagnostics"
+m_back:     .asciiz "0 Back"
 m_choice:   .asciiz "choice?"
 ask_ssid:   .asciiz "ssid? "
 ask_pw:     .asciiz "password? "
@@ -1098,11 +1322,23 @@ ask_gw:     .asciiz "gateway? "
 ask_mask:   .asciiz "mask? "
 ask_cc:     .asciiz "country? "
 ask_dns:    .asciiz "dns (empty=auto)? "
-ask_join:   .asciiz "network #? "
+ask_join:   .asciiz "number? "
 ask_find:   .asciiz "printer ip? "
 ask_dpi:    .asciiz "dpi? "
-ask_pick:   .asciiz "printer # (0=back)? "
+ask_pick:   .asciiz "number? "
 ask_mail:   .asciiz "email (return=saved)? "
+net_items:
+    .word n1, n2, n3, n4, n5, n6, n7, n8, m_back, 0
+prn_items:
+    .word p1, p2, p3, p4, p5, m_back, 0
+color_items:
+    .word c1, c2, m_back, 0
+page_items:
+    .word g1, g2, m_back, 0
+diag_items:
+    .word d1, d2, d3, m_back, 0
 s_dprint:   .asciiz "diag print"
 s_send:     .asciiz "report send"
 p_send:     .asciiz "report send "
+disc_count: .res 1
+disc_text:  .res 16*41

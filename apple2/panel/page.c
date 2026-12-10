@@ -91,27 +91,43 @@ static void copy_content(const char *wrapped, int index, char *out) {
     out[k] = '\0';
 }
 
+void iw_panel_title(char *out, const char *right) {
+    static const char left[] = "IW-PICO SETUP";
+    int pad;
+    int n;
+    if (!right)
+        right = "";
+    pad = IW_PANEL_COLS - (int)(sizeof left - 1) - (int)strlen(right);
+    if (pad < 1)
+        pad = 1;
+    n = snprintf(out, IW_PANEL_COLS + 1, "%s%*s%s", left, pad, "", right);
+    if (n < 0)
+        out[0] = '\0';
+}
+
 void iw_panel_format(const char *wrapped, int page, char lines[IW_PANEL_ROWS][IW_PANEL_COLS + 1]) {
     int pages = iw_panel_pages(wrapped);
     int row;
+    char right[32];
+    char foot[64];
+    int n;
     if (page < 1)
         page = 1;
     if (page > pages)
         page = pages;
+    snprintf(right, sizeof right, "pg %d/%d", page, pages);
+    iw_panel_title(lines[0], right);
+    memset(lines[1], '-', IW_PANEL_COLS);
+    lines[1][IW_PANEL_COLS] = '\0';
     for (row = 0; row < IW_PANEL_BODY; row++)
-        copy_content(wrapped, (page - 1) * IW_PANEL_BODY + row, lines[row]);
-    memset(lines[IW_PANEL_BODY], '-', IW_PANEL_COLS);
-    lines[IW_PANEL_BODY][IW_PANEL_COLS] = '\0';
-    {
-        char foot[64];
-        int n = snprintf(foot, sizeof foot,
-                         "pg %d/%d  SP next  P print  S send  B",
-                         page, pages);
-        if (n < 0)
-            n = 0;
-        if (n > IW_PANEL_COLS)
-            n = IW_PANEL_COLS;
-        memcpy(lines[IW_PANEL_ROWS - 1], foot, (size_t)n);
-        lines[IW_PANEL_ROWS - 1][n] = '\0';
-    }
+        copy_content(wrapped, (page - 1) * IW_PANEL_BODY + row, lines[row + 2]);
+    memset(lines[2 + IW_PANEL_BODY], '-', IW_PANEL_COLS);
+    lines[2 + IW_PANEL_BODY][IW_PANEL_COLS] = '\0';
+    n = snprintf(foot, sizeof foot, "space next  p print  s send  0 back");
+    if (n < 0)
+        n = 0;
+    if (n > IW_PANEL_COLS)
+        n = IW_PANEL_COLS;
+    memcpy(lines[IW_PANEL_ROWS - 1], foot, (size_t)n);
+    lines[IW_PANEL_ROWS - 1][n] = '\0';
 }

@@ -138,7 +138,11 @@ public:
     }
 
     const Params &params() const { return p_; }
-    int dpi() const { return p_.dpi; }
+    // Backfeed window for ink painted from now on. Text that never reverse
+    // feeds can run with one glyph's height, so the streamer may take rows
+    // sooner. The commit frontier only moves forward, so this is safe to
+    // change between lines.
+    void setRollback(int rows) { p_.rollback = rows < 0 ? 0 : rows; }    int dpi() const { return p_.dpi; }
     int planes() const { return p_.color ? 4 : 1; }
     int bytesPerLine() const { return bpl_; }
     int widthPx() const { return widthPx_; }

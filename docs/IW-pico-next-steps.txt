@@ -1,3 +1,7 @@
+Original request list. Items 1 through 5 are in the firmware. Item 4c
+(the driver portal) and item 6 (modem and SSH) are not built.
+The record of the work is docs/iw-pico-next-steps.md.
+
 Prepare an execution plan for my self hosted AI to execute
 1) update documentation to match current implementation
 2) IPP improvements
@@ -17,4 +21,3 @@ Prepare an execution plan for my self hosted AI to execute
 6) Do we have enough space on the card to also emulate an SSC in serial mode with AT command support for initiating telnet and ssh connections to remote hosts? If yes, plan out how to integrate https://github.com/bozimmerman/Zimodem
 	a. add a control panel menu option to switch from printer mode to modem mode
 	b. add ssh client support
-	

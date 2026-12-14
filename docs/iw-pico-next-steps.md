@@ -4,14 +4,16 @@ Execution plan for the notes in [IW-pico-next-steps.txt](IW-pico-next-steps.txt)
 
 Correct the docs, finish printer setup so a user never has to invent an IPP path, then add an Apple II 40-column setup screen with paged on-screen diagnostics. Stopping there is a complete system. The opt-in report inbox comes after. Modem/SSH stays a later mode, not a second stack beside the printer.
 
-Execute the phases in order. One phase, one commit, then stop. Do not start a later phase in the same session. Host tests: `cmake --build build-host -j8` then `ctest --test-dir build-host -E "parity|e2e_host"`. Firmware, only when the phase touches it: `cmake --build build-firmware --target iw-pico`. Hardware behavior stays unverified until the user flashes.
+Phases 1–6 are in the firmware. The sections below are the record of that work, corrected where the screen or the record version drifted from the code. Phase 7 (modem mode) is not built.
+
+Host tests: `cmake --build build-host -j8` then `ctest --test-dir build-host -E "parity|e2e_host"`. Firmware: `cmake --build build-firmware --target iw-pico`. Hardware behavior stays unverified until the user flashes.
 
 ## Already true (do not rebuild)
 
 - Unicast DNS is on. [lwipopts.h](../lwipopts.h) sets `LWIP_DNS 1`. [net/lwip_transport.cpp](../net/lwip_transport.cpp) `resolve()` accepts a numeric address or calls `dns_gethostbyname` and polls until the name is cached. A NULL callback is safe: lwIP only invokes `found` when it is non-NULL. DHCP installs the network's DNS servers. Static IP in [pico/main.cpp](../pico/main.cpp) `net_apply_static()` points DNS at the gateway.
-- IPP Get-Printer-Attributes already exists as `ipp_probe()` / `build_get_attrs()` in [pico/main.cpp](../pico/main.cpp). It checks the HTTP status only. The body is parsed just far enough for the IPP status code ([net/http_ipp.h](../net/http_ipp.h)); attribute values are discarded.
+- IPP Get-Printer-Attributes is `ipp_probe()` / `build_get_attrs()` in [pico/main.cpp](../pico/main.cpp). `test` checks the HTTP status. `ipp find` and `ipp discover` keep the attribute record (`g_lastAttrs`) for the diagnostic pages and the report.
 - TLS upgrade on HTTP 426, chunked PWG Print-Job, 300 dpi default, and config v2 migration are done.
-- DIP SW2 in [apple/board.c](../apple/board.c) is `0b01111100` (not 40-column). That is what stopped the SSC ROM from echoing every output byte to the Apple II screen. [apple2-guide.md](apple2-guide.md) still documents the old value `01110000`.
+- DIP SW2 in [apple/board.c](../apple/board.c) is `0b01111100` (not 40-column). That is what stopped the SSC ROM from echoing every output byte to the Apple II screen. [apple2-guide.md](apple2-guide.md) documents that value.
 
 ## What is already a library, and what is not
 
@@ -91,7 +93,7 @@ flowchart LR
 
 This is the last phase required for a complete system. Phase 6, the opt-in report, is separate and is now in the tree.
 
-The panel is not a program the user copies onto a disk. The 2 KB SSC ROM stays the image served while printing, byte for byte. `ESC ~ P` (after `PR#n`, `PRINT CHR$(27);"~P"`, or Escape, `~`, `P`, Return) arms a second image for `$C800–$C6FF` only. The slot page, including the `$Cn07` output entry and the `$CFFF` epilogue, is always the stock ROM. The bootstrap in that bank reads the rest of the panel from the Pico over the ACIA into `$9000` and jumps to it. Exit jumps to the Applesoft warm start with output back on the screen. Reset puts the printer ROM back. `ESC ~ S` is unchanged.
+The panel is not a program the user copies onto a disk. The 2 KB SSC ROM stays the image served while printing, byte for byte. `ESC ~ P` (after `PR#n`, `PRINT CHR$(27);"~P"`, or Escape, `~`, `P`, Return) arms a second image for `$C800–$CEFF` (0x700 bytes) only. The slot page, including the `$Cn07` output entry and the `$CFFF` epilogue, is always the stock ROM. The bootstrap in that bank reads the rest of the panel from the Pico over the ACIA into `$9000` and jumps to it. Exit jumps to the Applesoft warm start with output back on the screen. Reset puts the printer ROM back. `ESC ~ S` is unchanged.
 
 The screen the bootstrap loads (monospaced, inverse title, one prompt line):
 
@@ -100,11 +102,11 @@ IW-PICO SETUP          b23
 ----------------------------------------
 NET  up 192.168.1.123 dhcp
 SSID MyWifi
-DNS  gateway
-PRN  EPSON ET-4850 ipps
-     192.168.0.243/ipp/print
-     300 dpi  mono  letter
-JOB  sent 12  fail 0  drop 0
+DNS  auto
+PRN  EPSON ET-4850
+     ipps://192.168.0.243:631/ipp/print
+     300 dpi color letter
+JOB  sent 12 fail 0 drop 0
 ----------------------------------------
 1 Network
 2 Printer
@@ -113,13 +115,17 @@ JOB  sent 12  fail 0  drop 0
 0 Exit
 ----------------------------------------
 choice?
+
+http://github.com/eositis/IW-pico
 ```
 
-Submenus replace the menu block, not the status block:
+`DNS` is `auto` when no resolver is stored, otherwise the IPv4. `PRN` is the discovered model, or `printer` when a URI is saved and no attributes have been captured, or `(none)`. The dpi line follows the stored color mode and page size. The last line is the project URL.
 
-- Network: 1 SSID, 2 password (typed blind, stored, never displayed), 3 DHCP or static IP/gw/mask, 4 country, 5 DNS server, 6 scan and join, 0 back.
-- Printer: 1 discover, 2 find queue at an IP, 3 dpi, 4 mono/color, 5 letter/a4, 0 back.
-- Diagnostics: 1 trace on, 2 trace off, 3 view printer diagnostics, 0 back. On the pages, `P` prints the report and `S` sends it (phase 6).
+Submenus replace the whole screen (title word on the right, then the items):
+
+- Network: `1 SSID`, `2 Password`, `3 DHCP`, `4 Static address`, `5 Country`, `6 DNS`, `7 Scan`, `8 Join`, `0 Back`. The password is typed blind, stored, and never displayed.
+- Printer: `1 Discover`, `2 Find by IP`, `3 DPI`, `4 select color/mono`, `5 select page size`, `0 Back`. Discover shows `discovery in progress`, then a menu of up to four printers. `1`–`9` sends `ipp discover <n>`; `0` returns.
+- Diagnostics: `1 Trace on`, `2 Trace off`, `3 View printer diagnostics`, `0 Back`. On the pages, `P` prints the report and `S` sends it.
 
 The menu is a thin drawer over the same console commands (`ssid`, `ipp find`, `ipp discover`, `report send`). Do not invent a second config store.
 
@@ -133,17 +139,20 @@ The bootstrap is ca65, target 6502, linked into the UF2. It is not a ProDOS bina
 - Stored config (SSID, country, IPP URI, page, dpi, color, autolf, idle). Never the PSK.
 - Job counters: sent, failed, last HTTP/IPP status, drop counts.
 - SSC counters from `board_stats()`.
-- IPP discovery captured by `ipp find` / the last probe. This is the record a later phone-home report will send. It includes make and model, printer name and info, IEEE 1284 device id (brand, model, command set), uuid, DNS-SD name, firmware name and version, printer state and whether it is accepting jobs, media-ready (the loaded page size), media-default and media-supported, document formats and the preferred format, PWG raster types and resolutions, color modes, IPP versions and features, URI security and authentication, compression, PDF versions, sides, operations-supported, charset, language, printer-kind, and pages per minute. `printer-uri-supported` is in the same record. If none have been captured, one page says so. The Wi-Fi passphrase is never on these pages.
+- Heap free and the low-water mark.
+- IPP discovery captured by `ipp find` / the last probe. This is the record `report send` posts. It includes make and model, printer name and info, IEEE 1284 device id (brand, model, command set), uuid, DNS-SD name, firmware name and version, printer state and whether it is accepting jobs, media-ready (the loaded page size), media-default and media-supported, document formats and the preferred format, PWG raster types and resolutions, color modes, IPP versions and features, URI security and authentication, compression, PDF versions, sides, operations-supported, charset, language, printer-kind, and pages per minute. `printer-uri-supported` is in the same record. If none have been captured, one page says so. The Wi-Fi passphrase is never on these pages.
 - Trace text, only when a trace buffer is held.
 
 Paging is by full screen, not by scrolling a line. Each page is one 40x24 frame a photograph can hold by itself:
 
-- 22 lines of content, wrapped at column 40. Do not let a line run off the right edge.
+- Line 1 is `IW-PICO SETUP` with `pg n/m` on the right.
+- Line 2 is a rule.
+- 20 lines of content, wrapped at column 40.
 - Line 23 is a rule.
-- Line 24 is the footer: `pg 2/7  SP next  P print  S send  B`. The page number and the page count are both on that line, so a set of screenshots can be ordered and the user can see when the dump ends. `P` and `S` are handled by the panel program; they do not advance the page.
-- SPACE (or RETURN) advances one page and redraws the whole screen. B returns to the diagnostics menu. There is no live scroll.
+- Line 24 is the footer: `space next  p print  s send  0 back`. `P` and `S` do not advance the page.
+- SPACE or RETURN advances one page and redraws the whole screen. `0` or `B` returns to the diagnostics menu.
 
-The firmware serves each page as 24 lines. The Apple II prints the page it is given. A host test checks that a long fixture splits on 22-line boundaries and that the footer format includes `pg n/m`.
+The firmware serves each page as 24 lines. A host test checks that a long fixture splits on 20-line boundaries and that the title carries `pg n/m`.
 
 ## Phase 6 — Diagnostic report and inbox
 
@@ -167,7 +176,7 @@ Host test: JSON builder redacts `psk` and includes email. Do not require a live 
 
 ## Phase 7 — Modem mode: do not build it in this plan
 
-There is not enough RAM to emulate an SSC serial channel with telnet and SSH while the printer is live. The HIL notes put text near 642 KB and bss near 413 KB of the RP2350's 520 KB SRAM, with on the order of 70 KB heap free at idle, and a TLS handshake already consumes a large part of that. [Zimodem](https://github.com/bozimmerman/Zimodem) is an Arduino/ESP application, not a library; linking it in beside BandPaper and mbedTLS will not fit.
+There is not enough RAM to emulate an SSC serial channel with telnet and SSH while the printer is live. The current image is about 703 KB of text and 418 KB of bss. The RP2350 has 520 KB of SRAM. The malloc heap is about 77 KB total, and a TLS handshake already consumes a large part of that. [Zimodem](https://github.com/bozimmerman/Zimodem) is an Arduino/ESP application, not a library; linking it in beside BandPaper and mbedTLS will not fit.
 
 When this is picked up later, the shape is:
 
@@ -181,4 +190,4 @@ When this is picked up later, the shape is:
 - No OTA updates, no "apply this printer profile" response, no account system.
 - No IPv6, no second Wi-Fi stack, no change to the SSC ROM bytes.
 - No removal of `trace` or the SSC counters; the phase 5 pages and the phase 6 report use them.
-- Do not add `tools/diag-inbox`, `report send`, or any off-card service in phases 1–5.
+- The inbox and `report send` are phase 6. They file a report. They do not apply a config or download firmware.

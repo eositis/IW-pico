@@ -32,7 +32,7 @@ cmake --build build-firmware
       stamp; `build-firmware/gen/iw_build.h` exists — commit `BUILD_NUM`
       with the work it was built from
 - [ ] BOOTSEL (hold button → plug USB) → copy UF2 → board reboots
-- [ ] `arm-none-eabi-size iw-pico.elf` sanity: text ≈ 642 K, bss ≈ 413 K
+- [ ] `arm-none-eabi-size iw-pico.elf` sanity: text ≈ 703 K, bss ≈ 418 K
 
 ## 2. Console bring-up (no Apple II yet)
 
@@ -40,9 +40,10 @@ Open the CDC port at 115200.
 
 - [ ] Banner:
       `IW-pico build N  YYYY-MM-DD HH:MMZ  <git-hash>` (N/hash must match
-      the cmake stamp line) then
+      the cmake stamp line), then `boot reason: power-on`, then
       `Apple II ImageWriter -> IPP (PWG). Type `help` on the USB console.`
-      plus a `band: …px @300dpi mono, ring N slots` line
+      plus a `band: …px @300dpi color, ring N slots` line (color is the
+      default; a mono card says `mono`)
 - [ ] `status` echoes defaults (letter, 300, color, autolf on, idle 8s, dhcp)
 - [ ] Every console response starts flush at the left margin (CRLF line
       endings — no stair-stepped `status`/`help` output)

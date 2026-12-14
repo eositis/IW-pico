@@ -1152,14 +1152,32 @@ size_t build_get_attrs(uint8_t *b, size_t cap, const char *uri) {
     return n;
 }
 
-/* Write it all or die trying (bounded). */
+/* Write it all or die trying (bounded). write() is all-or-nothing, and a
+ * TLS slot takes at most one record per call (buf_space reports that cap,
+ * 1900 bytes). A report body is larger, so this walks the buffer in
+ * whatever slices the transport will accept. */
 bool net_write_all(iw_transport *t, const uint8_t *data, size_t len,
                    uint32_t budgetMs) {
     absolute_time_t dl = make_timeout_time_ms(budgetMs);
     size_t off = 0;
     while (off < len) {
-        iw_err w = t->write(t, data + off, len - off);
-        if (w == IW_OK) return true; /* transport is all-or-nothing */
+        size_t n = len - off;
+        if (t->buf_space) {
+            size_t space = t->buf_space(t);
+            /* A shut window still has to be probed. Passing the whole
+             * remainder would trip the TLS record cap and come back as
+             * IW_EMEM, which is not "try again". One byte distinguishes
+             * a full window (IW_EAGAIN) from a dead socket (IW_ECONN). */
+            if (space == 0)
+                n = 1;
+            else if (n > space)
+                n = space;
+        }
+        iw_err w = t->write(t, data + off, n);
+        if (w == IW_OK) {
+            off += n;
+            continue;
+        }
         if (w != IW_EAGAIN) return false;
         if (time_reached(dl)) return false;
         sleep_ms(2);

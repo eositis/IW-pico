@@ -74,7 +74,7 @@ cmake -B build-firmware -G Ninja \
 cmake --build build-firmware
 # → build-firmware/iw-pico.uf2 : hold BOOTSEL, plug in USB, drop the file
 # The journal sits in the two sectors under a2pico_flashsize(), which is
-# the shared Wi-Fi record. The program image is about 672 KB, so it also
+# the shared Wi-Fi record. The program text is about 700 KB, so it also
 # fits the RP2354B.
 
 # host build: same engine + tests, no hardware needed
@@ -109,43 +109,36 @@ with the work it was built from.
 
    ```
    IW-pico build 10  2026-12-01 01:30Z  628210c
+   boot reason: power-on
    Apple II ImageWriter -> IPP (PWG). Type `help` on the USB console.
-   band: 2550x3300px @300dpi mono, ring ... slots
+   band: 2550x3300px @300dpi color, ring ... slots
    net: no ssid configured (console: `ssid`... then `password`)
    ```
 
    The build line tells you exactly which firmware is on the card; it
    is repeated by `status` and printed by the Apple II status page.
 
-2. Point it at your network and printer:
+2. Point it at your network:
 
    ```
    ssid MyWifi
    password s3cret
    country DE
-   ipp find 192.168.1.50
    ```
 
-   Once Wi-Fi is up and no printer is saved, the card looks for printers
-   on the LAN and saves one (encrypted when the printer offers it).
-   `ipp discover` lists them; `ipp discover 1` saves that one. A guest
-   network often blocks the search; `ipp find 192.168.1.50` then probes
-   port 631 and saves the queue the printer reports, so you do not have
-   to know `/ipp/print`.
-   A URI can still be set by hand
-   (`ipp ipp://192.168.1.50:631/ipp/print`).
-   Watch `net: up 192.168.1.123`, then verify with `test` (sends an IPP
-   Get-Printer-Attributes probe and reports the HTTP status) and `sample`
-   (queues a canned self-test page through the real print pipeline).
-   If joining fails, the reason is printed; `scan` lists nearby 2.4 GHz
-   networks so you can see what the radio actually hears. The URI host
-   may be an IP address or a hostname (`ipp://office-printer:631/
-   ipp/print`); if hostnames don't resolve on your network — typically a
-   static IP whose gateway is not a DNS resolver — point the card at one
-   with `net dns <ipv4>`. If a program prints garbled output, `trace on`,
-   reproduce it from the Apple II, then `trace dump` — it prints what
-   the program actually sent plus live slot counters (`trace ssc` prints
-   just the counters).
+   - A few seconds after Wi-Fi is up, if no printer is saved, the card searches the LAN on its own.
+   - One printer is saved automatically, using the encrypted queue when the printer offers one.
+   - When several printers answer, it saves the first one that matches the color setting (color is the default).
+   - If that is the wrong printer, run `ipp discover` and then `ipp discover <n>` to select the right one.
+   - A guest network often blocks the search. `ipp find 192.168.1.50` probes port 631 and saves the queue the printer reports, so you do not have to know `/ipp/print`.
+   - A URI can still be set by hand: `ipp ipp://192.168.1.50:631/ipp/print`.
+   - The URI host may be an IP address or a hostname, for example `ipp://office-printer:631/ipp/print`.
+   - If hostnames do not resolve, typically a static IP whose gateway is not a DNS resolver, point the card at one with `net dns <ipv4>`.
+   - Watch for `net: up 192.168.1.123`.
+   - `test` sends an IPP Get-Printer-Attributes probe and reports the HTTP status.
+   - `sample` queues a canned self-test page through the real print pipeline.
+   - If joining fails, the reason is printed. `scan` lists nearby 2.4 GHz networks so you can see what the radio actually hears.
+   - If a program prints garbled output, run `trace on`, reproduce it from the Apple II, then `trace dump`. That prints what the program actually sent, plus live slot counters. `trace ssc` prints just the counters.
 
 3. On the Apple II, select the card's slot as the printer (e.g. `Pr#7`
    from Applesoft, or the slot's printer driver) with any software that
@@ -170,20 +163,21 @@ panel and returns output to the Apple II screen.
 
 The panel sets the same things as the USB console:
 
-- **1 Network** — SSID, password, DHCP or a static address, country,
-  DNS, plus scan and join.
-- **2 Printer** — discover a printer on the LAN, or find one by IP,
-  then dpi, color or mono, and letter or A4.
-- **3 Diagnostics** — turn the byte trace on or off, and view the
-  printer diagnostic report.
+- **1 Network** — eight items: SSID, password, DHCP, static address,
+  country, DNS, scan, and join.
+- **2 Printer** — discover, find by IP, dpi, color or mono, letter or A4.
+- **3 Diagnostics** — trace on, trace off, and view printer diagnostics.
 - **4 Print sample page** — one canned page through the real print path.
 
-A diagnostic report needs a discovery first, so the pages include the
-printer the card actually found. From **2 Printer** choose **1
-discover**. Then **3 Diagnostics**, **3 view printer diagnostics**.
-Space or Return advances a page, `B` goes back. `P` prints that report
-on the printer. `S` sends it. Sending a diagnostic report is still
-being finalized.
+The first screen's title row ends with `b` and the build number. Its
+last line is `http://github.com/eositis/IW-pico`. After a discovery,
+the diagnostic pages include the printer the card found. From **2
+Printer** choose **1 Discover**. Then **3 Diagnostics**, **3 View
+printer diagnostics**. Space or Return advances a page. `0` or `B`
+goes back. `P` prints that report on the printer. `S` asks for an
+email and posts the JSON to `https://iwprint.ositis.lv/report`. The
+Wi-Fi passphrase is not in it. The USB console does the same with
+`report email` and `report send`.
 
 Full Apple II-side instructions, the complete console reference, and
 troubleshooting: **[docs/apple2-guide.md](docs/apple2-guide.md)**.

@@ -58,14 +58,21 @@ immediately**.
 ssid MyWifi
 password s3cret
 country US
-ipp ipp://192.168.1.50:631/ipp/print
 ```
 
 Watch the console announce `net: joining "MyWifi"` → `net: associated;
-dhcp` → `net: up 192.168.1.123`, then:
+dhcp` → `net: up 192.168.1.123`. A few seconds after that, if no
+printer is saved, the card searches the LAN and saves one. A single
+printer is saved as it stands, on the encrypted queue when the printer
+offers one. When several printers answer, the card saves the first one
+that matches the color setting (color is the default). If that is the
+wrong printer, run `ipp discover` and then `ipp discover <n>` to select
+the right one. A guest network often blocks the search; `ipp find
+<ipv4>` probes that address directly. A URI can still be set by hand
+(`ipp ipp://192.168.1.50:631/ipp/print`). Then:
 
 ```
-test      → test: 192.168.1.50:631 -> http 200 (43 ms)
+test      → test: 192.168.1.50:631 (ipp) -> http 200 (43 ms)
 sample    → sample: queued 1 page(s) (sending)   ← a page should print
 ```
 
@@ -125,26 +132,33 @@ join straight at that AP's bssid+channel.
 net static 192.168.1.200 192.168.1.1 255.255.255.0
 net dns 192.168.1.10
 ```
-(`net dhcp` switches back; bare `net` shows the current setting, with
-`dns (gateway)` or `dns <ipv4>` for the resolver. The second line is
-optional — only needed when the gateway does not resolve names.)
+(`net dhcp` switches back; bare `net` shows the current setting. The
+resolver reads `dns (dhcp)` on DHCP with no override, `dns (gateway)`
+on a static address with no override, or `dns <ipv4>` when one is set.
+The second line is optional — only needed when the gateway does not
+resolve names.) Once this link is up and no printer is saved, the same
+automatic search described above runs and saves one printer. When
+several printers are on the network, run `ipp discover` and
+`ipp discover <n>` if the one it saved is not the right printer.
 
 ## 3. Connect the Apple II
 
-1. Power off, insert the card in any peripheral slot (the bus
-   interface decodes whichever slot select you use).
+1. Power off and insert the card. It works in any peripheral slot;
+   the bus interface decodes whichever slot select you use. Slot 1 is
+   recommended for maximum compatibility.
 2. Power on, enter Applesoft and print a test line:
 
    ```
-   PR#5        ← your slot
+   PR#1
    PRINT "HELLO FROM MY APPLE II"
    PRINT CHR$(12)   ← form feed: page flushes
    PR#0
    ```
 
 3. For software with printer setup menus (AppleWorks, etc.), pick
-   **slot n**, device **serial**, printer type **ImageWriter** — the
-   escape sequences it emits are exactly what the engine renders.
+   the card's slot (slot 1 when the card is there), device **serial**,
+   printer type **ImageWriter** — the escape sequences it emits are
+   exactly what the engine renders.
 
 **Page flush** happens on a form feed (CHR$ 12) or after `idle`
 seconds of silence (default 8 s — `idle 0` disables), because many
@@ -187,23 +201,8 @@ The card switches in a small bootstrap in place of the usual
 `$C800` printer ROM (the slot page, including the `PR#` entry, stays
 the Super Serial Card ROM, so printing is unchanged). That bootstrap
 reads the panel over the serial port into memory at `$9000` and runs
-it. The screen is 40 columns. Every screen starts with `IW-PICO SETUP`
-on the left and a short word on the right, with a dashed rule under
-it. The menu sets the same things as the USB console: network,
-printer, diagnostics, and a sample page. `0` leaves a menu (`0 Exit`
-on the first screen, `0 Back` on the others). A typed line is
-cancelled with Esc. Diagnostics item 3 is `View printer diagnostics`.
-The pages are a full screen each so a photograph stands on its own.
-The page number is on the title row (`pg 2/7`). Space or Return
-advances, `0` goes back (`B` still does), `P` prints the same report
-on the Epson, and `S` sends it. `S` asks `email (return=saved)?`.
-Esc leaves that line without sending. Return uses the address already
-stored; typing an address stores it and then sends. The card posts one
-JSON report to `https://iwprint.ositis.lv/report`. The Wi-Fi passphrase
-is not in it. After `ipp find` or discover, those pages include the
-printer's published identity: make and model, device id, firmware, the
-paper size loaded now, and the protocols and subsets it advertised.
-The footer is `space next  p print  s send  0 back`.
+it. Every screen below, and what each key sends to the card, is in
+[Control panel](#4-control-panel).
 
 Choosing Exit returns to the Applesoft prompt with output back on the
 screen (`PR#0`, or slot 3 again if 80-column mode was on). The panel
@@ -211,7 +210,233 @@ uses `$8F00` through about `$9F00`. A very large Applesoft program that
 occupied that memory is overwritten; `SAVE` it first. `ESC ~ S` is not
 affected.
 
-## 4. Color printing
+## 4. Control panel
+
+The screen is 40 columns and 24 rows. The pictures below are that
+screen. The first line of the home screen is inverse. Every other
+screen is normal text. Each one starts with `IW-PICO SETUP` on the
+left and a short word flush right, then a dashed rule. `0` leaves a
+menu (`0 Exit` on the home screen, `0 Back` on the others). On a
+prompt, Esc cancels the line and returns to the menu. A command that
+finishes shows its reply, a rule, and `any key`; any key returns to
+the menu that launched it.
+
+The panel types the same commands as the USB console. It does not keep
+a second copy of the settings.
+
+### Home
+
+![Home screen: network status, four menu items, and choice?](images/panel/home.png)
+
+The title row ends with `b` and the build number. The block under it
+is the live network, the SSID, the DNS setting (`auto` when none is
+stored), the printer, the dpi, color, and page size, and the job
+counters. The last row is `http://github.com/eositis/IW-pico`. The
+cursor waits after `choice?`.
+
+| Key | Opens |
+|---|---|
+| `1` | Network |
+| `2` | Printer |
+| `3` | Diagnostics |
+| `4` | Print sample page. Sends `sample` |
+| `0` | Exit, back to the Applesoft prompt |
+
+### 1 Network
+
+Once the SSID and password are stored and the link is up, the card
+searches for printers on its own if none is saved. One printer on the
+LAN is saved automatically. When several are present, it saves the
+first one that matches color or mono; if that is the wrong printer,
+use **2 Printer → 1 Discover** and pick the right one. The same search
+runs after DHCP, a static address, or `join`, because those are what
+bring the link up. It does not replace a printer that is already saved.
+
+![Network menu: SSID through Join](images/panel/network.png)
+
+#### 1 SSID
+
+![SSID prompt](images/panel/ssid.png)
+
+Type the network name and Return. The card receives `ssid` plus that
+name. At most 32 characters are sent. Return on an empty line, or Esc,
+goes back without saving.
+
+#### 2 Password
+
+![Password prompt with the passphrase shown as stars](images/panel/password.png)
+
+Each key is shown as `*`. The card receives `password` plus the
+passphrase. The passphrase is stored and is never printed back. It
+must be 8 to 63 characters; anything else comes back on the result
+screen as `invalid: passphrase must be 8..63 chars`. Esc, or Return
+on an empty line, goes back without saving.
+
+#### 3 DHCP
+
+No prompt. The card receives `net dhcp` and then shows the result
+screen. A successful change says `ok`.
+
+![Result screen after a command that answered ok](images/panel/result-ok.png)
+
+#### 4 Static address
+
+![Static address prompts for ip, gateway, and mask](images/panel/static.png)
+
+Three lines, in order: `ip?`, `gateway?`, `mask?`. Each accepts at
+most 15 characters. Esc or an empty line on any of them goes back
+without saving. When all three are filled, the card receives
+`net static <ip> <gateway> <mask>`.
+
+#### 5 Country
+
+![Country prompt](images/panel/country.png)
+
+A two-letter WLAN country code. The card receives `country` plus those
+two letters. Any other length goes back to the network menu without
+saving.
+
+#### 6 DNS
+
+![DNS prompt](images/panel/dns.png)
+
+An IPv4 address is sent as `net dns <address>`. Return on an empty
+line sends `net dns clear`, which restores the automatic resolver
+(the DHCP server, or the gateway when the address is static). Esc
+goes back without sending.
+
+#### 7 Scan
+
+No prompt. The card receives `scan`. The result lists the 2.4 GHz
+networks the radio heard: number, name, channel, signal, and whether
+the network is open or secured. The join pauses for the survey and
+then starts again.
+
+![Scan result](images/panel/result-scan.png)
+
+#### 8 Join
+
+![Join prompt](images/panel/join.png)
+
+The number is from the last scan. The card receives `join` plus that
+number, which aims the join at that access point's address and
+channel. An empty line or Esc goes back. `join: scan first` means
+there is no survey to pick from yet.
+
+### 2 Printer
+
+![Printer menu](images/panel/printer.png)
+
+#### 1 Discover
+
+![Discovery in progress](images/panel/discover-wait.png)
+
+The card receives `ipp discover` and searches the LAN. When the search
+finishes, the same screen lists up to four printers. `1` through `9`
+sends `ipp discover` plus that number and saves that queue. `0` returns
+to the printer menu and leaves the saved queue as it is. With no
+printer saved, a single match is saved on its own. With several, the
+card probes them and keeps the one that matches color or mono.
+
+![Discovery list](images/panel/discover-list.png)
+
+#### 2 Find by IP
+
+![Find-by-IP prompt](images/panel/find.png)
+
+The card receives `ipp find` plus that address. It probes port 631,
+saves the queue the printer reports, and prints the model on the
+result screen. Esc or an empty line goes back without probing.
+
+#### 3 DPI
+
+![DPI prompt](images/panel/dpi.png)
+
+The card receives `dpi` plus the number. The accepted range is 72 to
+1440. The default is 300. Esc or an empty line goes back.
+
+#### 4 select color/mono
+
+![Color menu](images/panel/color.png)
+
+`1` sends `color color`. `2` sends `color mono`. `0` returns to the
+printer menu.
+
+#### 5 select page size
+
+![Page-size menu](images/panel/page.png)
+
+`1` sends `page letter`. `2` sends `page a4`. `0` returns to the
+printer menu.
+
+### 3 Diagnostics
+
+![Diagnostics menu](images/panel/diagnostics.png)
+
+`1` sends `trace on`. `2` sends `trace off`. Both then show the result
+screen. `0` returns home.
+
+#### 3 View printer diagnostics
+
+![A diagnostic page](images/panel/diag.png)
+
+One full screen: the title row carries `pg n/m`, then a rule, 20 lines
+of the report, a rule, and the footer
+`space next  p print  s send  0 back`. The report is the build, the
+network, the stored settings except the Wi-Fi passphrase, the job
+counters, the SSC counters, the heap, and, after a discovery or
+`ipp find`, the printer's published identity (make and model, device
+id, firmware, the paper size loaded now, and the protocols it
+advertised). A trace that is currently held is included. If no
+printer has been queried, the page says
+`no printer attributes captured`.
+
+Before sending a report about a printer that will not print correctly,
+fill the pages the report is built from:
+
+1. Wi-Fi is up, and a printer is saved. The automatic search does this
+   when only one printer is on the LAN. When several are present, run
+   **1 Discover** (or `ipp find <ip>` from the console) and select the
+   printer that misbehaves. Open these pages again and check that the
+   make, model, and firmware are on them. `no printer attributes
+   captured` means the report has no printer identity yet.
+2. Turn the trace on (**1 Trace on**), reproduce the bad print from
+   the Apple II, then come back to these pages. The trace of what the
+   program sent is included only while it is still held.
+3. Press `S`, enter the email address, and wait for `sent`.
+
+If the printer is incompatible, open a ticket at
+[github.com/eositis/IW-pico/issues](https://github.com/eositis/IW-pico/issues)
+and send the diagnostic report with `S` (or `report send` on the USB
+console) so the ticket and the report can be matched by the email
+address.
+
+| Key | Effect |
+|---|---|
+| Space or Return | Next page |
+| `0` or `B` | Back to the diagnostics menu |
+| `P` | Print this report on the printer. The card receives `diag print` and answers `printing` |
+| `S` | Ask for an email, then send the report |
+
+![Email prompt for a diagnostic send](images/panel/email.png)
+
+Esc returns to the page without sending. Return with the line empty
+sends `report send`, which uses the address already stored. Typing an
+address sends `report send` plus that address, and the address is
+stored. It must contain one `@`, no spaces, and at most 63 characters.
+The card posts one JSON report to `https://iwprint.ositis.lv/report`.
+The Wi-Fi passphrase is not in it. A finished send says `sent`.
+
+![Result after a diagnostic send](images/panel/result-sent.png)
+
+### 4 Print sample page
+
+No prompt. The card receives `sample` and queues one canned page
+through the real print path.
+
+![Sample result](images/panel/result-sample.png)
+
+## 5. Color printing
 
 Color is the default. The card sends an sRGB raster, and `ESC K`
 selects the ribbon color at any point in the page. Black, yellow,
@@ -229,7 +454,7 @@ color color         ← back to color (the default)
 8-bit gray page. Use it when the job has no color and you want it
 to finish sooner. There is no separate raster-format setting.
 
-## 5. Console reference
+## 6. Console reference
 
 ```
 help status ssid password country ipp net page dpi color
@@ -280,12 +505,19 @@ ipp ipp://192.168.1.50:631/ipp/print
 page letter  dpi 300  color color
 autolf on  idle 8s  rollback auto
 build 10 2026-12-01 01:30Z 628210c  up 312s  rx 4815  band live 41  queued 1  drop p0/i0
-net up 192.168.1.123  tls off  sent 3  failed 0  last http 200/0x0000  ring 2410
+net up 192.168.1.123  tls off  sent 3  failed 0  last http 200/0x0000  ring 2410  max rx gap …  max tdre-low …
+ssc: …
+apple waited: …
+apple quiet gaps …
+data bytes: …
+sys: boot power-on  heap free … min …
 ```
 
-The last two lines are the live half; everything above is the stored
-configuration. The same report goes to paper via `ESC ~ S` from the
-Apple II (section 3).
+The stored configuration is the block above `build`. From `build`
+down is live: the job line, then SSC timing, quiet-gap counts, byte
+counts, the boot reason, and the heap. The same report goes to paper
+via `ESC ~ S` from the Apple II (section 3). When a DNS override is
+stored, the `net` line also ends with `dns <ipv4>`.
 
 | Field | Meaning |
 |---|---|
@@ -295,7 +527,7 @@ Apple II (section 3).
 | `queued` | closed pages waiting to stream (0–2 typical) |
 | `drop p…/i…` | **pages dropped / ink rows dropped** — nonzero means the printer or network couldn't keep up and pages were lost. Lower `dpi`, fix Wi-Fi, or check the printer queue |
 | `net` | `off` / `joining` / `no ip` / `up <addr>` |
-| `tls` | IPPS transport active (printer answered plain IPP with 426) |
+| `tls` | the job stream is using TLS (`ipps://`, or a plain URI that answered 426) |
 | `sent` / `failed` | pages accepted by the printer / failed since boot |
 | `last http` | HTTP + IPP status of the last job (`200/0x0000` = perfect; `200/0x0408` = HTTP fine but printer rejected) |
 | `ring` | bytes buffered awaiting the socket (transient is normal) |
@@ -305,7 +537,7 @@ associating; `connect h:p failed` — wrong IP/port or printer asleep;
 `http 404` — wrong path; `[non-2xx]` — printer rejected the job
 (often a full tray or bad queue path).
 
-## 6. Persistence
+## 7. Persistence
 
 Settings other than Wi-Fi are journaled to a pair of dedicated flash
 sectors (double buffering, CRC + sequence numbers) that sit immediately
@@ -314,17 +546,18 @@ shared record, so another a2pico firmware on the same card sees the same
 network. Power-cycling the Apple II loses nothing: the card boots,
 rejoins the network and prints. `factory` erases the journal and the
 shared Wi-Fi record; defaults: Letter, 300 dpi, color, auto-LF on, 8 s
-idle, DHCP, country US.
+idle, DHCP, country US, no diagnostic email.
 
-Stored settings are versioned. Old (v1 and v2) records are read and
-upgraded on the fly: fields a record predates — like the v3 DNS
-resolver — come up as their default (DHCP/gateway), and the only value
-that is actively rewritten is the v1-era 240 dpi default, which becomes
-300 (a v2-era 240 was a deliberate console choice and stays). Wi-Fi
-credentials, the IPP URI and every other deliberate choice survive. The
-next `save` rewrites the record as v3.
+Stored settings are versioned. The current record is v4. v1 and v2
+have no DNS field and load it as 0 (DHCP's resolver, or the gateway
+when the address is static). v3 has DNS and no diagnostic email, so
+the email comes up empty. The only value that is actively rewritten is
+the v1-era 240 dpi default, which becomes 300 (a v2-era 240 was a
+deliberate console choice and stays). Wi-Fi credentials, the IPP URI,
+the diagnostic email, and every other deliberate choice survive. The
+next `save` rewrites the record as v4.
 
-## 7. Tuning
+## 8. Tuning
 
 * **page length**: a letter sheet keeps 64 lines of 6-per-inch text.
   The card starts a new page there. A full 11 in form shows 64.5 lines
